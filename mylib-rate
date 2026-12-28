@@ -1,0 +1,192 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+die() {
+    printf 'mylib-rate: %s\n' "$*" >&2
+    exit 2
+}
+
+# ------------------------------------------------------------
+# Arguments and configuration
+# ------------------------------------------------------------
+
+(( $# == 2 || $# == 3 )) ||
+    die "Usage: mylib-rate FILE LEVEL [PLAYLIST_DIRECTORY]"
+
+level=$2
+
+[[ $level =~ ^[0-4]$ ]] ||
+    die "Rating must be an integer from 0 to 4"
+
+[[ -f $1 && ! -L $1 ]] ||
+    die "Expected a regular, non-symbolic file: $1"
+
+# Use the same absolute filepath representation as mylib-rebuild.
+
+IFS= read -r -d '' song < <(realpath -ez -- "$1") ||
+    die "Cannot resolve filepath: $1"
+
+[[ $song != *$'\n'* && $song != *$'\r'* ]] ||
+    die "Filepath cannot be represented safely in M3U"
+
+if (( $# == 3 )); then
+
+    out=$3
+
+elif [[ -n ${RFo:-} ]]; then
+
+    out=$RFo
+
+else
+
+    out=$(
+        set +u
+        source "$HOME/bin/SharedFunctions" >/dev/null || exit 1
+        printf '%s' "${RFo:-}"
+    ) || die "Cannot load SharedFunctions"
+
+fi
+
+[[ -d $out ]] || die "Invalid playlist directory: $out"
+
+export LC_ALL=C
+
+script=$(realpath -e -- "${BASH_SOURCE[0]}")
+tag="${script%/*}/mylib-tag"
+
+[[ -x $tag ]] || die "Cannot execute: $tag"
+
+today=$(date +%F)
+
+# ------------------------------------------------------------
+# Shared lock with mylib-rebuild
+# ------------------------------------------------------------
+
+exec 8>>"$out/.mylib-playlists.lock"
+
+flock -n 8 || die "Another playlist operation is running"
+
+work=$(mktemp -d -- "$out/.mylib-rate.XXXXXXXX")
+
+trap 'rm -rf -- "$work"' EXIT
+
+declare -a pending=()
+
+# ------------------------------------------------------------
+# Playlist operations
+#
+# count   : count exact occurrences of the current song
+# without : output everything except the current song
+#
+# The filepath is passed through ENVIRON so awk never
+# interprets its backslashes or punctuation as expressions.
+# ------------------------------------------------------------
+
+playlist_rows() {
+
+    MYLIB_TARGET="$song" awk -v operation="$1" '
+
+        BEGIN {
+            target = ENVIRON["MYLIB_TARGET"]
+        }
+
+        {
+            path = $0
+
+            if (NR == 1)
+                sub(/^\357\273\277/, "", path)
+
+            sub(/\r$/, "", path)
+
+            if (path == target) {
+                matches++
+                next
+            }
+
+            if (operation == "without")
+                print
+        }
+
+        END {
+            if (operation == "count")
+                print matches + 0
+        }
+
+    ' "$2"
+}
+
+# ------------------------------------------------------------
+# Prepare an individual playlist update.
+#
+# wanted=1 : exactly one occurrence
+# wanted=0 : no occurrences
+# ------------------------------------------------------------
+
+stage_playlist() {
+
+    local name=$1
+    local wanted=$2
+    local source="$out/$name"
+    local destination="$work/$name"
+    local matches
+
+    [[ -f $source && -r $source && ! -L $source ]] ||
+        die "Missing or inaccessible playlist: $source"
+
+    matches=$(playlist_rows count "$source")
+
+    # Avoid rewriting playlists already in the correct state.
+
+    if (( matches == wanted )); then
+        return 0
+    fi
+
+    # Remove existing occurrences, including duplicates.
+
+    playlist_rows without "$source" > "$destination"
+
+    if (( wanted )); then
+        printf '%s\n' "$song" >> "$destination"
+    fi
+
+    chmod --reference="$source" -- "$destination"
+
+    pending+=("$name")
+}
+
+# ------------------------------------------------------------
+# Establish desired playlist memberships
+# ------------------------------------------------------------
+
+for n in {0..4}; do
+    stage_playlist "Level_$n.m3u" "$(( n <= level ))"
+done
+
+# Any explicit evaluation removes the song from the inbox.
+# This includes Level 0.
+
+stage_playlist "Unsorted.m3u" 0
+
+
+# ------------------------------------------------------------
+# Embed identity and evaluation in one protected write
+# ------------------------------------------------------------
+
+"$tag" set "$song" --ensure-id \
+    MYLIB_LEVEL "$level" \
+    MYLIB_EVALUATED_DATE "$today" ||
+    die "Could not embed evaluation metadata"
+    
+# ------------------------------------------------------------
+# Publish only playlists that actually require modification.
+# ------------------------------------------------------------
+
+for name in "${pending[@]}"; do
+
+    mv -fT -- "$work/$name" "$out/$name" ||
+        die "Metadata saved, but updating $name failed. Retry."
+
+done
+
+exit 0

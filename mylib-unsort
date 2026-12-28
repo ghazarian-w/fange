@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+
+[[ $# == 1 && -f $1 && -r $1 ]] || {
+    echo "Usage: mylib-unsort PLAYLIST.m3u" >&2
+    exit 2
+}
+
+directory=$(dirname -- "$1")
+errors=0
+
+while IFS= read -r song || [[ -n $song ]]; do
+
+    # Handle UTF-8 BOM, Windows line endings and M3U comments.
+    song=${song#$'\xef\xbb\xbf'}
+    song=${song%$'\r'}
+    [[ -z $song || $song == \#* ]] && continue
+
+    # Support relative and absolute filepaths.
+    [[ $song == /* ]] || song="$directory/$song"
+
+    "$HOME/bin/mylib-tag" unset "$song" MYLIB_LEVEL ||
+        ((++errors))
+
+done < "$1"
+
+echo "Finished. Errors: $errors"
+(( errors == 0 ))

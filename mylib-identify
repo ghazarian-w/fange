@@ -1,0 +1,248 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+export LC_ALL=C
+
+die() {
+    printf 'mylib-identify: %s\n' "$*" >&2
+    exit 1
+}
+
+usage() {
+    echo "Usage: mylib-identify [--dry-run|--apply] DIRECTORY"
+}
+
+# ------------------------------------------------------------
+# Arguments and configuration
+# ------------------------------------------------------------
+
+apply=0
+
+case "${1-}" in
+    --apply)   apply=1; shift ;;
+    --dry-run) shift ;;
+    -h|--help) usage; exit 0 ;;
+esac
+
+if (( $# != 1 )); then
+    usage >&2
+    exit 2
+fi
+
+root=$1
+
+[[ -d $root ]] || die "Not a directory: $root"
+[[ ! $root -ef / ]] || die "Refusing to scan the filesystem root"
+
+[[ $root == /* ]] || root="$PWD/$root"
+
+tag="$(dirname -- "${BASH_SOURCE[0]}")/mylib-tag"
+
+[[ -x $tag ]] || die "Cannot execute: $tag"
+
+uuid_pattern='^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'
+
+# Prevent concurrent runs of this installed utility.
+exec 8<"${BASH_SOURCE[0]}"
+flock -n 8 || die "Another identification operation is running"
+
+# ------------------------------------------------------------
+# Internal state
+# ------------------------------------------------------------
+
+declare -A owners=()
+declare -a pending=()
+declare -a signatures=()
+
+scanned=0
+ignored=0
+problems=0
+assigned=0
+
+problem() {
+    printf '%s: %q\n' "$1" "$2" >&2
+    ((++problems))
+}
+
+# Hard-link count, device, inode, size, modification and
+# metadata-change timestamps.
+signature() {
+    stat -c '%h:%d:%i:%s:%y:%z' -- "$1"
+}
+
+# ------------------------------------------------------------
+# Collect the directory inventory.
+#
+# A temporary manifest allows us to detect traversal failures
+# before making any modifications.
+# ------------------------------------------------------------
+
+manifest=$(mktemp)
+
+trap 'rm -f -- "$manifest"' EXIT
+
+echo "Building inventory..."
+
+find -H "$root" -type f \
+    ! -name '.mylib-tag.*' \
+    -print0 > "$manifest" ||
+    die "Directory traversal failed"
+
+# ------------------------------------------------------------
+# Pass 1 — Inspect existing identities
+# ------------------------------------------------------------
+
+echo "Inspecting identifiers..."
+
+while IFS= read -r -d '' file; do
+
+    case "${file,,}" in
+        *.mp3|*.flac|*.ogg|*.oga|*.opus|*.m4a) ;;
+        *)
+            ((++ignored))
+            continue
+            ;;
+    esac
+
+    ((++scanned))
+
+    if (( scanned % 500 == 0 )); then
+        printf '  Scanning file %d...\n' "$scanned"
+    fi
+
+    if ! before=$(signature "$file"); then
+        problem "Cannot inspect file" "$file"
+        continue
+    fi
+
+    if id=$("$tag" get "$file" MYLIB_ID); then
+
+        if [[ ! $id =~ $uuid_pattern ]]; then
+
+            problem "Invalid UUID" "$file"
+
+        elif [[ ${owners[$id]+exists} ]]; then
+
+            printf 'Duplicate UUID: %s\n  %q\n  %q\n' \
+                "$id" "${owners[$id]}" "$file" >&2
+
+            ((++problems))
+
+        else
+            owners[$id]=$file
+        fi
+
+        continue
+
+    else
+        status=$?
+    fi
+
+    # Exit status 3 specifically means that the tag is absent.
+    # Other failures must never be mistaken for missing UUIDs.
+    if (( status == 2 )); then (( --scanned, ++ignored )); continue; fi
+    if (( status != 3 )); then
+
+        problem "Metadata reading failed" "$file"
+
+    elif [[ $before != 1:* ]]; then
+
+        problem "Unidentified hard-linked file" "$file"
+
+    elif [[ ! -w $file || ! -O $file ||
+            ! -w ${file%/*} || ! -x ${file%/*} ]]; then
+
+        problem "Insufficient permissions" "$file"
+
+    else
+
+        pending+=("$file")
+        signatures+=("$before")
+
+    fi
+
+done < "$manifest"
+
+# ------------------------------------------------------------
+# Inspection report
+# ------------------------------------------------------------
+
+printf '\n'
+printf 'Supported files:       %d\n' "$scanned"
+printf 'Distinct valid UUIDs:  %d\n' "${#owners[@]}"
+printf 'Awaiting UUIDs:        %d\n' "${#pending[@]}"
+printf 'Other files ignored:   %d\n' "$ignored"
+printf 'Problems:              %d\n' "$problems"
+printf '\n'
+
+(( problems == 0 )) ||
+    die "Inspection failed. No music files were modified."
+
+if (( ! apply )); then
+    echo "Dry run complete. No music files were modified."
+    exit 0
+fi
+
+total=${#pending[@]}
+
+if (( total == 0 )); then
+    echo "Nothing to identify."
+    exit 0
+fi
+
+# ------------------------------------------------------------
+# Pass 2 — Assign permanent identities
+# ------------------------------------------------------------
+
+echo "Assigning UUIDs..."
+
+for i in "${!pending[@]}"; do
+
+    file=${pending[i]}
+
+    # Refuse to operate on files changed since inspection.
+
+    if ! current=$(signature "$file") ||
+        [[ $current != "${signatures[i]}" ]]; then
+
+        die "File changed since inspection: $file"
+    fi
+
+    # Generate a UUID absent from both the original inventory
+    # and the identifiers assigned during this operation.
+
+    while :; do
+
+        IFS= read -r id < /proc/sys/kernel/random/uuid ||
+            die "UUID generation failed"
+
+        [[ $id =~ $uuid_pattern ]] ||
+            die "System returned an invalid UUID"
+
+        [[ ${owners[$id]+exists} ]] || break
+
+    done
+
+    # mylib-tag already performs write verification and
+    # protects existing identifiers against replacement.
+
+    if ! "$tag" set "$file" MYLIB_ID "$id"; then
+
+        die "Assignment failed after $assigned successes: $file"
+
+    fi
+
+    owners[$id]=$file
+
+    ((++assigned))
+
+    if (( assigned % 100 == 0 )); then
+        printf '  Assigned %d / %d\n' "$assigned" "$total"
+    fi
+
+done
+
+printf '\n'
+printf 'Identification complete.\n'
+printf 'New UUIDs:             %d\n' "$assigned"
+printf 'Total distinct UUIDs:  %d\n' "${#owners[@]}"

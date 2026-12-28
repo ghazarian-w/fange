@@ -1,0 +1,207 @@
+#!/usr/bin/env bash
+
+die() {
+    printf 'mylib-migrate: %s\n' "$*" >&2
+    exit 2
+}
+
+# ------------------------------------------------------------
+# Arguments and configuration
+# ------------------------------------------------------------
+
+usage="Usage: mylib-migrate [--dry-run|--apply] [PLAYLIST_DIRECTORY]"
+mode=dry-run
+
+case "${1-}" in
+    --apply)   mode=apply; shift ;;
+    --dry-run) shift ;;
+    -h|--help) echo "$usage"; exit 0 ;;
+    -*)        die "$usage" ;;
+esac
+
+if (( $# == 0 )); then
+    source "$HOME/bin/SharedFunctions" ||
+        die "Cannot load SharedFunctions"
+
+    set -- "${RFo:-}"
+fi
+
+set -euo pipefail
+
+[[ $# == 1 && -d $1 ]] || die "$usage"
+
+directory=$1
+tag="$(dirname -- "${BASH_SOURCE[0]}")/mylib-tag"
+
+[[ -x $tag ]] || die "Cannot execute: $tag"
+
+# Prevent concurrent runs of this utility.
+exec 8<"${BASH_SOURCE[0]}"
+flock -n 8 || die "Another migration is running"
+
+# ------------------------------------------------------------
+# Pass 1 — Establish historical ratings
+# ------------------------------------------------------------
+
+declare -A ratings=()
+declare -a changes=(0 0 0 0 0)
+
+errors=0
+conflicts=0
+missing=0
+unchanged=0
+processed=0
+changed=0
+
+echo "Reading historical playlists..."
+
+# Level_0 is deliberately excluded.
+
+for level in {1..4}; do
+
+    playlist="$directory/Level_$level.m3u"
+
+    [[ -f $playlist && -r $playlist ]] ||
+        die "Cannot read: $playlist"
+
+    while IFS= read -r path || [[ -n $path ]]; do
+
+        # Remove CRLF and optional UTF-8 byte-order mark.
+        path=${path%$'\r'}
+        path=${path#$'\xef\xbb\xbf'}
+
+        [[ -n $path && $path != \#* ]] || continue
+
+        if [[ $path != /* ]]; then
+            printf 'INVALID PATH | Level_%d | %s\n' \
+                "$level" "$path" >&2
+            ((++errors))
+            continue
+        fi
+
+        # Higher levels overwrite lower levels.
+        ratings["$path"]=$level
+
+    done < "$playlist"
+
+done
+
+total=${#ratings[@]}
+
+printf 'Distinct historical ratings: %d\n' "$total"
+printf 'Operation: %s\n\n' "$mode"
+
+# ------------------------------------------------------------
+# Pass 2 — Inspect and migrate individual files
+# ------------------------------------------------------------
+
+for path in "${!ratings[@]}"; do
+
+    level=${ratings["$path"]}
+
+    ((++processed))
+
+    if (( processed % 500 == 0 )); then
+        printf '  Processing %d / %d\n' "$processed" "$total"
+    fi
+
+    # Historical playlists may contain deleted music.
+
+    if [[ ! -f $path ]]; then
+        printf 'MISSING | Level_%d | %s\n' "$level" "$path" >&2
+        ((++missing))
+        continue
+    fi
+
+    # Distinguish absent metadata from metadata reading errors.
+
+    status=0
+    existing=$("$tag" get "$path" MYLIB_LEVEL) || status=$?
+
+    case "$status" in
+
+        0)
+            if [[ $existing == "$level" ]]; then
+
+                ((++unchanged))
+
+            else
+
+                printf 'CONFLICT | Existing=%s Playlist=%d | %s\n' \
+                    "$existing" "$level" "$path" >&2
+
+                ((++conflicts))
+
+            fi
+
+            continue
+            ;;
+
+        3)
+            # No existing rating. Eligible for migration.
+            ;;
+
+        *)
+            printf 'READ FAILED | %s\n' "$path" >&2
+            ((++errors))
+            continue
+            ;;
+
+    esac
+
+    # mylib-tag handles protected writing and verification.
+
+    if [[ $mode == apply ]]; then
+
+        if ! "$tag" set "$path" MYLIB_LEVEL "$level"; then
+            printf 'WRITE FAILED | %s\n' "$path" >&2
+            ((++errors))
+            continue
+        fi
+
+    fi
+
+    ((++changes[level]))
+    ((++changed))
+
+done
+
+# ------------------------------------------------------------
+# Migration report
+# ------------------------------------------------------------
+
+echo
+echo "========================================"
+echo "            MIGRATION REPORT"
+echo "========================================"
+
+if [[ $mode == apply ]]; then
+    echo "New embedded ratings:"
+else
+    echo "Proposed embedded ratings:"
+fi
+
+echo
+
+for level in {1..4}; do
+    printf '  Level %d:            %8d\n' "$level" "${changes[level]}"
+done
+
+echo
+printf 'Total new ratings:      %8d\n' "$changed"
+printf 'Already correct:        %8d\n' "$unchanged"
+printf 'Missing files:          %8d\n' "$missing"
+printf 'Rating conflicts:       %8d\n' "$conflicts"
+printf 'Other errors:           %8d\n' "$errors"
+echo
+
+if [[ $mode == dry-run ]]; then
+    echo "Dry run complete. No music files were modified."
+else
+    echo "Migration complete."
+fi
+
+# Stale playlist entries are expected and are not fatal.
+# Report actual conflicts and errors through the exit status.
+
+(( conflicts == 0 && errors == 0 ))

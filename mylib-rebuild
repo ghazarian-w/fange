@@ -1,0 +1,582 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+die() {
+    printf 'mylib-rebuild: %s\n' "$*" >&2
+    exit 2
+}
+
+usage='Usage:
+  mylib-rebuild MUSIC_DIRECTORY [PLAYLIST_DIRECTORY]
+                [--jobs N]
+                [--list NAME CONDITION ...] ...'
+
+# ------------------------------------------------------------
+# Configuration
+# ------------------------------------------------------------
+
+case "${1-}" in
+    -h|--help) echo "$usage"; exit 0 ;;
+    ''|-*)     die "$usage" ;;
+esac
+
+[[ -d $1 ]] || die "Not a directory: $1"
+
+root=$(realpath -e -- "$1")
+shift
+
+[[ $root != / ]] || die "Refusing to scan filesystem root"
+
+if (( $# )) && [[ $1 != -* ]]; then
+
+    out=$1
+    shift
+
+elif [[ -n ${RFo:-} ]]; then
+
+    out=$RFo
+
+else
+
+    out=$(
+        set +u
+        source "$HOME/bin/SharedFunctions" >/dev/null || exit 1
+        printf '%s' "${RFo:-}"
+    ) || die "Cannot load SharedFunctions"
+
+fi
+
+[[ -d $out ]] || die "Invalid playlist directory: $out"
+
+out=$(realpath -e -- "$out")
+
+# ------------------------------------------------------------
+# Lock and temporary workspace
+# ------------------------------------------------------------
+
+exec 8>>"$out/.mylib-playlists.lock"
+
+flock -n 8 || die "Another playlist operation is running"
+
+work=$(mktemp -d -- "$out/.mylib-build.XXXXXXXX")
+
+trap 'rm -rf -- "$work"' EXIT
+
+# ------------------------------------------------------------
+# Filesystem inventory
+# ------------------------------------------------------------
+
+echo "Building filesystem inventory..."
+
+find "$root" -type f \
+    ! -name '.mylib-tag.*' \
+    -print0 > "$work/inventory" ||
+    die "Filesystem traversal failed"
+
+# ------------------------------------------------------------
+# Parallel metadata reader and playlist generator
+#
+# A persistent pool of Mutagen workers reads the collection.
+# Only the parent process writes playlists.
+# ------------------------------------------------------------
+
+python3 -X utf8 - "$work" "$@" <<'PYTHON'
+
+import argparse
+import math
+import operator
+import os
+import re
+import sys
+
+from contextlib import ExitStack
+from multiprocessing import get_context
+from pathlib import Path
+
+from mutagen import File
+from mutagen.mp3 import MP3
+from mutagen.mp4 import MP4
+from mutagen.flac import FLAC
+from mutagen.oggvorbis import OggVorbis
+from mutagen.oggopus import OggOpus
+
+
+# ------------------------------------------------------------
+# Arguments
+# ------------------------------------------------------------
+
+work = Path(sys.argv[1])
+
+parser = argparse.ArgumentParser(
+    prog="mylib-rebuild",
+    allow_abbrev=False,
+    add_help=False
+)
+
+parser.add_argument(
+    "--jobs",
+    type=int,
+    default=min(8, os.cpu_count() or 1)
+)
+
+parser.add_argument(
+    "--list",
+    dest="playlists",
+    action="append",
+    nargs="+",
+    default=[]
+)
+
+args = parser.parse_args(sys.argv[2:])
+
+if args.jobs < 1:
+    parser.error("--jobs must be positive")
+
+
+# ------------------------------------------------------------
+# Supported formats
+# ------------------------------------------------------------
+
+TAGGABLE = (
+    ".mp3", ".flac", ".ogg", ".oga", ".opus", ".m4a"
+)
+
+INVENTORY_ONLY = (
+    ".wav", ".aif", ".aiff", ".ape", ".wv", ".aac", ".wma"
+)
+
+LEVEL = "MYLIB_LEVEL"
+
+fields = {LEVEL}
+
+standard = [f"Level_{n}" for n in range(5)] + ["Unsorted"]
+
+custom = {}
+
+
+# ------------------------------------------------------------
+# Compile custom playlist conditions
+# ------------------------------------------------------------
+
+from datetime import date
+
+KEY = r"MYLIB_[A-Z][A-Z0-9_]*"
+
+comparisons = {
+    "=":  operator.eq,
+    "!=": operator.ne,
+    ">=": operator.ge,
+    "<=": operator.le,
+    ">":  operator.gt,
+    "<":  operator.lt
+}
+
+
+def number(value):
+
+    result = float(value)
+
+    if not math.isfinite(result):
+        raise ValueError("Expected a finite number")
+
+    return result
+
+
+def calendar_date(value):
+
+    result = date.fromisoformat(value)
+
+    if result.isoformat() != value:
+        raise ValueError("Expected YYYY-MM-DD")
+
+    return result
+
+
+def compile_condition(expression):
+
+    # --------------------------------------------------------
+    # Presence and absence
+    # --------------------------------------------------------
+
+    present = re.fullmatch(rf"({KEY})\?", expression)
+    absent = re.fullmatch(rf"!({KEY})", expression)
+
+    if present or absent:
+
+        key = (present or absent).group(1)
+        fields.add(key)
+
+        wanted = present is not None
+
+        return lambda tags: (key in tags) == wanted
+
+    # --------------------------------------------------------
+    # Ordinary comparisons
+    # --------------------------------------------------------
+
+    match = re.fullmatch(
+        rf"({KEY})(>=|<=|!=|=|>|<)(.+)",
+        expression
+    )
+
+    if not match:
+        parser.error(f"Invalid condition: {expression}")
+
+    key, symbol, expected = match.groups()
+
+    fields.add(key)
+
+    compare = comparisons[symbol]
+
+    # All fields ending in _DATE use calendar comparisons.
+    # Other equality tests retain exact textual matching.
+    # Other ordered comparisons are numerical.
+
+    if key.endswith("_DATE"):
+        convert = calendar_date
+        expected_type = "ISO date (YYYY-MM-DD)"
+
+    elif symbol in ("=", "!="):
+        convert = str
+        expected_type = "text"
+
+    else:
+        convert = number
+        expected_type = "number"
+
+    try:
+        target = convert(expected)
+
+    except (TypeError, ValueError, OverflowError):
+        parser.error(f"Expected {expected_type}: {expression}")
+
+    def matches(tags):
+
+        values = tags.get(key)
+
+        # Missing fields never satisfy ordinary comparisons,
+        # including inequality.
+        if not values:
+            return False
+
+        try:
+
+            if symbol == "!=":
+                return all(
+                    compare(convert(value), target)
+                    for value in values
+                )
+
+            return any(
+                compare(convert(value), target)
+                for value in values
+            )
+
+        except (TypeError, ValueError, OverflowError):
+
+            # Malformed stored values do not satisfy typed
+            # comparisons. The auditor can report them later.
+            return False
+
+    return matches
+
+
+# ------------------------------------------------------------
+# Compile AND / OR groups once, before reading audio files.
+#
+# A B OR C D means:
+# (A AND B) OR (C AND D)
+# ------------------------------------------------------------
+
+def compile_query(conditions):
+
+    groups = [[]]
+
+    for condition in conditions:
+
+        if condition == "OR":
+
+            if not groups[-1]:
+                parser.error("Missing condition before OR")
+
+            groups.append([])
+
+        else:
+
+            groups[-1].append(
+                compile_condition(condition)
+            )
+
+    if not groups[-1]:
+        parser.error("Missing condition after OR")
+
+    def matches(tags):
+
+        return any(
+            all(condition(tags) for condition in group)
+            for group in groups
+        )
+
+    return matches
+
+
+reserved = {name.casefold() for name in standard}
+
+for name, *conditions in args.playlists:
+
+    if name.lower().endswith(".m3u"):
+        name = name[:-4]
+
+    if (
+        not name.strip()
+        or name.startswith(".")
+        or any(c in name for c in "/\r\n")
+        or name.casefold() in reserved
+    ):
+        parser.error(f"Invalid or duplicate playlist name: {name!r}")
+
+    if not conditions:
+        parser.error(f"No conditions supplied for {name}")
+
+    reserved.add(name.casefold())
+
+    custom[name] = compile_query(conditions)
+
+
+# ------------------------------------------------------------
+# Metadata abstraction
+# ------------------------------------------------------------
+
+def read_tags(path):
+
+    audio = File(path)
+
+    if isinstance(audio, MP3):
+        prefix = "TXXX:"
+
+    elif isinstance(audio, MP4):
+        prefix = "----:com.apple.iTunes:"
+
+    elif isinstance(audio, (FLAC, OggVorbis, OggOpus)):
+        prefix = ""
+
+    else:
+        raise ValueError("Unsupported audio container")
+
+    tags = audio.tags
+
+    if tags is None:
+        return {}
+
+    result = {}
+
+    # A differently capitalized rating must not accidentally
+    # send an evaluated song back into the sorting queue.
+
+    if prefix:
+        canonical = prefix + LEVEL
+
+        for key in tags.keys():
+            if key != canonical and key.casefold() == canonical.casefold():
+                raise ValueError("Noncanonical MYLIB_LEVEL field")
+
+    for key in fields:
+
+        values = tags.get(prefix + key)
+
+        if values is None:
+            continue
+
+        if isinstance(audio, MP3):
+            values = values.text
+
+        elif isinstance(audio, MP4):
+            values = [value.decode("utf-8") for value in values]
+
+        result[key] = tuple(values)
+
+    # Reject malformed or ambiguous ratings.
+
+    rating = result.get(LEVEL)
+
+    if rating is not None and (
+        len(rating) != 1 or rating[0] not in ("0", "1", "2", "3", "4")
+    ):
+        raise ValueError(f"Invalid rating: {rating!r}")
+
+    return result
+
+
+def inspect(path):
+
+    if not path.lower().endswith(TAGGABLE):
+        return None, None
+
+    try:
+        return read_tags(path), None
+
+    except Exception as error:
+        return None, f"{type(error).__name__}: {error}"
+
+
+# ------------------------------------------------------------
+# Prepare inventory
+# ------------------------------------------------------------
+
+paths = []
+
+for raw in (work / "inventory").read_bytes().split(b"\0"):
+
+    path = os.fsdecode(raw)
+
+    if not path.lower().endswith(TAGGABLE + INVENTORY_ONLY):
+        continue
+
+    if "\n" in path or "\r" in path:
+        print(f"Invalid M3U filepath: {path!r}", file=sys.stderr)
+        continue
+
+    paths.append(path)
+
+if not paths:
+    sys.exit("No audio files found. Existing playlists untouched.")
+
+# Independent of worker completion order.
+paths.sort()
+
+jobs = min(args.jobs, len(paths))
+
+print(f"Audio files: {len(paths):,}")
+print(f"Workers:     {jobs}")
+print(f"Playlists:   {len(standard) + len(custom)}")
+print(flush=True)
+
+
+# ------------------------------------------------------------
+# Generate all playlists simultaneously
+# ------------------------------------------------------------
+
+errors = 0
+readable = 0
+unsupported = 0
+
+names = standard + list(custom)
+
+# Explicit fork context because the Python adapter runs from
+# a Bash heredoc on Linux.
+
+with get_context("fork").Pool(jobs) as pool, ExitStack() as stack:
+
+    output = {
+        name: stack.enter_context(
+            (work / f"{name}.m3u").open(
+                "w",
+                encoding="utf-8",
+                errors="surrogateescape"
+            )
+        )
+        for name in names
+    }
+
+    results = pool.imap(inspect, paths, chunksize=32)
+
+    for index, (path, result) in enumerate(zip(paths, results), 1):
+
+        tags, error = result
+
+        line = path + "\n"
+
+        if index % 5000 == 0:
+            print(f"  Processed {index:,} / {len(paths):,}", flush=True)
+
+        # Level 0 is the complete inventory.
+
+        output["Level_0"].write(line)
+
+        if error is not None:
+            print(f"{error} | {path}", file=sys.stderr)
+            errors += 1
+            continue
+
+        if tags is None:
+            unsupported += 1
+            continue
+
+        readable += 1
+
+        # Missing rating and explicit zero are different states.
+
+        if LEVEL not in tags:
+
+            output["Unsorted"].write(line)
+
+        else:
+
+            rating = int(tags[LEVEL][0])
+
+            for n in range(1, rating + 1):
+                output[f"Level_{n}"].write(line)
+
+        # Evaluate additional playlists independently.
+
+        for name, matches in custom.items():
+
+            if matches(tags):
+                output[name].write(line)
+
+
+if errors and not readable:
+    sys.exit("All metadata reads failed. Existing playlists untouched.")
+
+print()
+print(f"Metadata errors:        {errors}")
+print(f"Inventory-only formats: {unsupported}")
+print()
+
+PYTHON
+
+# ------------------------------------------------------------
+# Install generated playlists
+#
+# Validate destinations before replacing anything.
+# Each replacement is an atomic filesystem rename.
+# ------------------------------------------------------------
+
+generated=("$work"/*.m3u)
+
+for source in "${generated[@]}"; do
+
+    destination="$out/${source##*/}"
+
+    [[ ! -L $destination ]] ||
+        die "Refusing to replace symbolic link: $destination"
+
+    if [[ -e $destination ]]; then
+
+        [[ -f $destination ]] ||
+            die "Invalid destination: $destination"
+
+        chmod --reference="$destination" -- "$source"
+
+    fi
+
+done
+
+printf '%-32s %10s\n' "Playlist" "Tracks"
+printf '%s\n' '-------------------------------------------'
+
+for source in "${generated[@]}"; do
+
+    name=${source##*/}
+
+    tracks=$(wc -l < "$source")
+
+    mv -fT -- "$source" "$out/$name"
+
+    printf '%-32s %10d\n' "$name" "$tracks"
+
+done
+
+echo
+echo "Playlists generated in: $out"

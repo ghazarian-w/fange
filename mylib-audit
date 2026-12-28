@@ -1,0 +1,798 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+script=$(realpath -e -- "${BASH_SOURCE[0]}")
+
+exec python3 -B -X utf8 - "${script%/*}" "$@" <<'PYTHON'
+
+import argparse
+import os
+import stat
+import sys
+
+from collections import Counter, defaultdict
+from multiprocessing import get_context
+from pathlib import Path
+
+sys.path.insert(0, sys.argv.pop(1))
+
+from mylib_tagio import EXTENSIONS, Tags, validate
+
+
+# ============================================================
+# Configuration
+# ============================================================
+
+INVENTORY_ONLY = {
+    ".wav", ".aif", ".aiff", ".ape", ".wv", ".aac", ".wma"
+}
+
+RECOGNIZED = EXTENSIONS | INVENTORY_ONLY
+
+VOICE_DECISIONS = {
+    "vocal": "true",
+    "instrumental": "false"
+}
+
+parser = argparse.ArgumentParser(
+    prog="mylib-audit",
+    description="Read-only inspection of embedded MYLIB metadata."
+)
+
+parser.add_argument(
+    "directory",
+    nargs="?",
+    type=Path,
+    default=Path.home() / "Musique/Level_0"
+)
+
+parser.add_argument(
+    "--jobs",
+    type=int,
+    default=12,
+    help="Number of parallel metadata readers"
+)
+
+args = parser.parse_args()
+
+root = args.directory.expanduser().resolve()
+
+if not root.is_dir() or root == Path("/"):
+    parser.error("Invalid music directory")
+
+if args.jobs < 1:
+    parser.error("--jobs must be positive")
+
+
+# ============================================================
+# Statistical accumulators
+# ============================================================
+
+formats = Counter()
+problems = Counter()
+invalid = Counter()
+levels = Counter()
+dates = Counter()
+
+owners = defaultdict(list)
+
+# Independent statistics for:
+#   Entire collection
+#   Level 3 and above
+#   Level 4 exclusively
+
+cohorts = [Counter(), Counter(), Counter()]
+
+moods = set()
+
+
+def issue(category, path, detail=""):
+
+    problems[category] += 1
+
+    message = f"{category} | {str(path)!r}"
+
+    if detail:
+        message += f" | {str(detail)!r}"
+
+    print(message, file=sys.stderr)
+
+
+def percentage(part, total):
+
+    if not total:
+        return "N/A"
+
+    return f"{100 * part / total:.2f}%"
+
+
+# ============================================================
+# Parallel metadata inspection
+#
+# Discover all personal metadata fields, including fields
+# introduced after this utility was written.
+#
+# Absent fields do not appear in the resulting dictionary.
+# Invalid fields appear with a value of None.
+# ============================================================
+
+def inspect(path):
+
+    try:
+
+        reader = Tags(path)
+
+        native = reader.audio.tags
+        prefix = reader.prefix
+
+        legacy = (
+            prefix == "TXXX:"
+            and native is not None
+            and native.version[:2] not in ((2, 3), (2, 4))
+        )
+
+        marker = (prefix + "MYLIB_").upper()
+
+        keys = {
+            key[len(prefix):].upper()
+            for key in (native or {}).keys()
+            if key.upper().startswith(marker)
+        }
+
+        values = {}
+        errors = {}
+
+        for key in keys:
+
+            short = key[len("MYLIB_"):]
+
+            try:
+
+                value = reader.get(key)
+
+                if value is None or not value.strip():
+                    raise ValueError("Empty personal metadata field")
+
+                # Reuse the exact validation rules of mylib-tag.
+                validate(key, value)
+
+                if short == "VOCAL_AUTO_CLASS":
+
+                    if value not in ("vocal", "instrumental", "review"):
+                        raise ValueError(
+                            f"Unknown automatic classification: {value}"
+                        )
+
+                values[short] = value
+
+            except Exception as error:
+
+                values[short] = None
+                errors[short] = str(error)
+
+        return path, values, errors, legacy, None
+
+    except Exception as error:
+
+        return path, None, {}, False, (
+            f"{type(error).__name__}: {error}"
+        )
+
+
+# ============================================================
+# Classification statistics
+#
+# Generate statistical observations for one music file.
+# The observations can then be counted in multiple cohorts.
+# ============================================================
+
+def observations(tags):
+
+    yield "tracks"
+
+    # --------------------------------------------------------
+    # Automatic voice analysis
+    # --------------------------------------------------------
+
+    mean = tags.get("VOCAL_SCORE")
+    p90 = tags.get("VOCAL_P90_SCORE")
+
+    if mean is not None:
+        yield "voice_mean"
+
+    if p90 is not None:
+        yield "voice_p90"
+
+    if mean is not None and p90 is not None:
+        yield "voice_pair"
+
+    if "VOCAL_SCORE" not in tags:
+        yield "voice_missing_score"
+
+    source = tags.get("VOCAL_SOURCE")
+
+    if source == "original":
+        yield "voice_original"
+
+    elif source == "vggish":
+        yield "voice_vggish"
+
+    # --------------------------------------------------------
+    # Definitive voice classifications
+    # --------------------------------------------------------
+
+    vocal = tags.get("VOCAL_BOOL")
+
+    if vocal == "true":
+        yield "voice_yes"
+
+    elif vocal == "false":
+        yield "voice_no"
+
+    # --------------------------------------------------------
+    # Mood analysis
+    # --------------------------------------------------------
+
+    if any(
+        key.startswith("MOOD_")
+        and key.endswith("_SCORE")
+        and value is not None
+        for key, value in tags.items()
+    ):
+        yield "mood_scores"
+
+    mood = tags.get("MOOD")
+
+    if mood is not None:
+        yield ("mood", mood)
+
+    # --------------------------------------------------------
+    # Shared classification logic
+    #
+    # An automatic suggestion is not a definitive decision.
+    # An automatic review is only pending while the definitive
+    # field is genuinely absent.
+    # --------------------------------------------------------
+
+    for dimension, decision_key in (
+        ("VOCAL", "VOCAL_BOOL"),
+        ("MOOD", "MOOD")
+    ):
+
+        final = tags.get(decision_key)
+        automatic = tags.get(dimension + "_AUTO_CLASS")
+
+        if decision_key not in tags:
+
+            yield dimension + "_missing"
+
+        elif final is not None:
+
+            yield dimension + "_decided"
+
+        else:
+
+            yield dimension + "_invalid"
+
+        if automatic is None:
+            continue
+
+        yield dimension + "_automatic"
+
+        if automatic == "review":
+
+            if decision_key not in tags:
+                yield dimension + "_pending"
+
+            elif final is not None:
+                yield dimension + "_resolved"
+
+        elif final is not None:
+
+            if dimension == "VOCAL":
+                expected = VOICE_DECISIONS[automatic]
+            else:
+                expected = automatic
+
+            yield dimension + "_compared"
+
+            if final != expected:
+                yield dimension + "_disagreement"
+
+    # --------------------------------------------------------
+    # Additional future classification dimensions
+    # --------------------------------------------------------
+
+    for key in ("ENERGY", "CONTEXT"):
+
+        if tags.get(key) is not None:
+            yield key
+
+
+# ============================================================
+# Filesystem inventory
+# ============================================================
+
+print(f"Music directory: {root}")
+print("Building filesystem inventory...", flush=True)
+
+paths = []
+
+
+def traversal_error(error):
+    issue("FILESYSTEM ERROR", error.filename, error)
+
+
+for directory, _, filenames in os.walk(
+    root,
+    followlinks=False,
+    onerror=traversal_error
+):
+
+    for filename in filenames:
+
+        if filename.startswith(".mylib-tag."):
+            continue
+
+        extension = Path(filename).suffix.lower()
+
+        if extension not in RECOGNIZED:
+            continue
+
+        path = os.path.join(directory, filename)
+
+        try:
+            info = os.stat(path, follow_symlinks=False)
+        except OSError as error:
+            issue("FILESYSTEM ERROR", path, error)
+            continue
+
+        # Ignore symbolic links and special files, consistently
+        # with mylib-rebuild's regular-file inventory.
+
+        if not stat.S_ISREG(info.st_mode):
+            continue
+
+        if "\r" in path or "\n" in path:
+            issue("INVALID M3U PATH", path)
+            continue
+
+        formats[extension] += 1
+
+        if extension in INVENTORY_ONLY:
+            continue
+
+        if info.st_nlink != 1:
+            issue("HARD-LINKED FILE", path)
+
+        paths.append(path)
+
+
+inventory = sum(formats.values())
+
+if not inventory:
+    parser.error("No recognized music files found")
+
+workers = min(args.jobs, len(paths))
+
+print(f"Recognized audio files: {inventory:,}")
+print(f"Parallel readers:       {workers}")
+print(flush=True)
+
+
+# ============================================================
+# Aggregate metadata inspection results
+# ============================================================
+
+def register(result):
+
+    path, tags, errors, legacy, failure = result
+
+    if failure is not None:
+        issue("UNREADABLE METADATA", path, failure)
+        return
+
+    if legacy:
+        issue("LEGACY ID3", path)
+
+    for key, error in errors.items():
+
+        invalid[key] += 1
+        issue("INVALID FIELD", path, f"MYLIB_{key}: {error}")
+
+    # --------------------------------------------------------
+    # Permanent identity
+    # --------------------------------------------------------
+
+    if "ID" not in tags:
+
+        issue("MISSING UUID", path)
+
+    elif tags["ID"] is not None:
+
+        owners[tags["ID"]].append(path)
+
+    # --------------------------------------------------------
+    # Musical evaluation
+    #
+    # Invalid ratings are not the same thing as missing ones.
+    # They are excluded from query-eligible statistics, just
+    # as they are in mylib-rebuild.
+    # --------------------------------------------------------
+
+    level = tags.get("LEVEL", "unrated")
+
+    if level is None:
+        return
+
+    levels[level] += 1
+
+    # An unsorted track may legitimately retain an old date
+    # following a mylib-unsort operation.
+
+    if level == "unrated":
+
+        if tags.get("EVALUATED_DATE") is not None:
+            dates["retained"] += 1
+
+    elif "EVALUATED_DATE" not in tags:
+
+        dates["missing"] += 1
+
+    elif tags["EVALUATED_DATE"] is not None:
+
+        dates["dated"] += 1
+
+    # --------------------------------------------------------
+    # Classification statistics
+    # --------------------------------------------------------
+
+    mood = tags.get("MOOD")
+
+    if mood is not None:
+        moods.add(mood)
+
+    facts = tuple(observations(tags))
+
+    cohorts[0].update(facts)
+
+    if level in ("3", "4"):
+        cohorts[1].update(facts)
+
+    if level == "4":
+        cohorts[2].update(facts)
+
+
+if paths:
+
+    with get_context("fork").Pool(workers) as pool:
+
+        results = pool.imap_unordered(
+            inspect,
+            paths,
+            chunksize=32
+        )
+
+        for index, result in enumerate(results, 1):
+
+            register(result)
+
+            if index % 5000 == 0:
+
+                print(
+                    f"  Inspected {index:,} / {len(paths):,}",
+                    flush=True
+                )
+
+
+# ============================================================
+# Duplicate identity detection
+# ============================================================
+
+duplicates = {
+    identifier: files
+    for identifier, files in owners.items()
+    if len(files) > 1
+}
+
+for identifier, files in sorted(duplicates.items()):
+
+    for path in sorted(files):
+        issue("DUPLICATE UUID", path, identifier)
+
+
+# ============================================================
+# Report formatting
+# ============================================================
+
+def section(title):
+
+    print()
+    print("=" * 72)
+    print(f"  {title}")
+    print("=" * 72)
+
+
+def metric(label, value):
+
+    print(f"{label:<45} {value:>12,}")
+
+
+def columns():
+
+    print()
+    print(
+        f"{'':<35}"
+        f"{'All':>12}"
+        f"{'Level 3+':>12}"
+        f"{'Level 4':>12}"
+    )
+    print("-" * 71)
+
+
+def row(label, key):
+
+    values = "".join(
+        f"{group[key]:>12,}"
+        for group in cohorts
+    )
+
+    print(f"{label:<35}{values}")
+
+
+def coverage(label, key):
+
+    values = "".join(
+        f"{percentage(group[key], group['tracks']):>12}"
+        for group in cohorts
+    )
+
+    print(f"{label:<35}{values}")
+
+
+def disagreement_rate(dimension):
+
+    values = "".join(
+        f"{percentage(group[dimension + '_disagreement'], group[dimension + '_compared']):>12}"
+        for group in cohorts
+    )
+
+    print(f"{'Disagreement rate':<35}{values}")
+
+
+readable = len(paths) - problems["UNREADABLE METADATA"]
+
+eligible = sum(levels.values())
+
+rated = eligible - levels["unrated"]
+
+
+# ============================================================
+# Inventory and integrity
+# ============================================================
+
+section("FILESYSTEM AND METADATA")
+
+metric("Recognized audio files", inventory)
+metric("Supported formats", len(paths))
+metric("Inventory-only formats", inventory - len(paths))
+metric("Readable metadata", readable)
+metric("Unreadable metadata", problems["UNREADABLE METADATA"])
+metric("Legacy ID3 tags", problems["LEGACY ID3"])
+metric("Hard-linked files", problems["HARD-LINKED FILE"])
+metric("Invalid M3U paths", problems["INVALID M3U PATH"])
+metric("Filesystem errors", problems["FILESYSTEM ERROR"])
+
+print()
+print("Format distribution:")
+
+for extension, count in formats.most_common():
+    metric(f"  {extension}", count)
+
+
+section("PERMANENT IDENTITIES")
+
+metric("Files with valid UUIDs", sum(map(len, owners.values())))
+metric("Distinct valid UUIDs", len(owners))
+metric("Missing UUIDs", problems["MISSING UUID"])
+metric("Invalid UUIDs", invalid["ID"])
+metric("Duplicate UUID groups", len(duplicates))
+metric("Files affected by duplicates", sum(map(len, duplicates.values())))
+
+print()
+print(
+    "Identity coverage: "
+    + percentage(sum(map(len, owners.values())), readable)
+)
+
+
+section("PERSONAL METADATA VALIDITY")
+
+metric("Invalid personal metadata fields", sum(invalid.values()))
+
+for key, count in invalid.most_common():
+    metric(f"  MYLIB_{key}", count)
+
+
+# ============================================================
+# Ratings and evaluation history
+# ============================================================
+
+section("MUSICAL EVALUATION")
+
+metric("Eligible tracks", eligible)
+metric("Explicitly evaluated", rated)
+metric("Unsorted", levels["unrated"])
+metric("Invalid ratings", invalid["LEVEL"])
+
+print()
+print(f"Evaluation progress: {percentage(rated, eligible)}")
+
+print()
+print(
+    f"{'Rating':<15}"
+    f"{'Exclusive':>14}"
+    f"{'Cumulative M3U':>20}"
+    f"{'% of evaluated':>20}"
+)
+print("-" * 69)
+
+for n in range(5):
+
+    exclusive = levels[str(n)]
+
+    # Level 0 is the full inventory, NOT the set of ratings
+    # greater than or equal to zero.
+
+    if n == 0:
+        cumulative = inventory
+    else:
+        cumulative = sum(levels[str(i)] for i in range(n, 5))
+
+    print(
+        f"{'Level ' + str(n):<15}"
+        f"{exclusive:>14,}"
+        f"{cumulative:>20,}"
+        f"{percentage(exclusive, rated):>20}"
+    )
+
+print()
+
+metric("Rated with valid evaluation date", dates["dated"])
+metric("Rated without evaluation date", dates["missing"])
+metric("Unrated with retained date", dates["retained"])
+
+
+# ============================================================
+# Voice classifications
+# ============================================================
+
+section("VOICE ANALYSIS AND CLASSIFICATION")
+
+columns()
+
+row("Tracks", "tracks")
+
+print()
+
+row("Mean analysis score", "voice_mean")
+row("P90 analysis score", "voice_p90")
+row("Both analysis scores", "voice_pair")
+row("Original analysis source", "voice_original")
+row("VGGish analysis source", "voice_vggish")
+row("Missing mean score", "voice_missing_score")
+
+print()
+
+row("Understandable voices", "voice_yes")
+row("No understandable voices", "voice_no")
+row("No definitive decision", "VOCAL_missing")
+row("Invalid definitive decision", "VOCAL_invalid")
+
+coverage("Classification coverage", "VOCAL_decided")
+
+print()
+
+row("Automatic classifications", "VOCAL_automatic")
+row("Reviews resolved", "VOCAL_resolved")
+row("Reviews pending", "VOCAL_pending")
+row("Comparable decisions", "VOCAL_compared")
+row("Decision disagreements", "VOCAL_disagreement")
+
+disagreement_rate("VOCAL")
+
+
+# ============================================================
+# Mood classifications
+# ============================================================
+
+section("MOOD ANALYSIS AND CLASSIFICATION")
+
+columns()
+
+row("Tracks", "tracks")
+row("With automatic mood scores", "mood_scores")
+row("Classified mood", "MOOD_decided")
+row("Unclassified mood", "MOOD_missing")
+row("Invalid mood", "MOOD_invalid")
+
+coverage("Classification coverage", "MOOD_decided")
+
+print()
+
+row("Automatic classifications", "MOOD_automatic")
+row("Reviews resolved", "MOOD_resolved")
+row("Reviews pending", "MOOD_pending")
+row("Comparable decisions", "MOOD_compared")
+row("Decision disagreements", "MOOD_disagreement")
+
+disagreement_rate("MOOD")
+
+print()
+print(f"Distinct mood labels: {len(moods):,}")
+
+if moods:
+
+    print()
+    print("Mood distribution:")
+
+    columns()
+
+    for mood in sorted(
+        moods,
+        key=lambda name: (
+            -cohorts[0][("mood", name)],
+            name
+        )
+    ):
+
+        row(repr(mood), ("mood", mood))
+
+
+# ============================================================
+# Additional classification dimensions
+# ============================================================
+
+section("OTHER CLASSIFICATIONS")
+
+columns()
+
+row("Energy classifications", "ENERGY")
+coverage("Energy coverage", "ENERGY")
+
+print()
+
+row("Context classifications", "CONTEXT")
+coverage("Context coverage", "CONTEXT")
+
+
+# ============================================================
+# Final health summary
+# ============================================================
+
+section("LIBRARY HEALTH")
+
+findings = sum(problems.values())
+
+if findings:
+
+    for category, count in problems.most_common():
+        if count:
+            metric(category, count)
+
+    print()
+    metric("Total findings", findings)
+
+    print()
+    print("Individual findings have been written to stderr.")
+
+else:
+
+    print("No metadata or filesystem problems detected.")
+
+print()
+
+sys.exit(1 if findings else 0)
+
+PYTHON

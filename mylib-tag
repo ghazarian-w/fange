@@ -1,0 +1,104 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+usage() {
+    printf '%s\n' \
+        'Usage:' \
+        '  mylib-tag get FILE KEY' \
+        '  mylib-tag unset FILE KEY' \
+        '  mylib-tag set FILE [--ensure-id] KEY VALUE [KEY VALUE ...]' >&2
+
+    exit 2
+}
+
+(( $# >= 3 )) || usage
+
+operation=$1
+file=$2
+
+shift 2
+
+ensure_id=0
+
+case "$operation" in
+
+    get|unset)
+        (( $# == 1 )) || usage
+        ;;
+
+    set)
+        if [[ $1 == --ensure-id ]]; then
+            ensure_id=1
+            shift
+        fi
+
+        (( $# >= 2 && $# % 2 == 0 )) || usage
+        ;;
+
+    *)
+        usage
+        ;;
+
+esac
+
+script=$(realpath -e -- "${BASH_SOURCE[0]}")
+library=${script%/*}
+
+exec python3 -X utf8 - \
+    "$library" "$operation" "$file" "$ensure_id" "$@" <<'PYTHON'
+
+import sys
+import uuid
+
+_, library, operation, filename, ensure_id, *args = sys.argv
+
+sys.path.insert(0, library)
+
+from mylib_tagio import Tags, update
+
+
+def request(get):
+
+    if operation == "unset":
+        return {args[0]: None}
+
+    changes = dict(zip(args[::2], args[1::2]))
+
+    if len(changes) * 2 != len(args):
+        raise ValueError("Duplicate metadata key")
+
+    if ensure_id == "1":
+
+        if "MYLIB_ID" in changes:
+            raise ValueError("Cannot combine --ensure-id with MYLIB_ID")
+
+        existing = get("MYLIB_ID")
+
+        changes["MYLIB_ID"] = (
+            str(uuid.uuid4()) if existing is None else existing
+        )
+
+    return changes
+
+
+try:
+
+    if operation == "get":
+
+        value = Tags(filename).get(args[0])
+
+        if value is None:
+            sys.exit(3)
+
+        print(value)
+
+    else:
+        update(filename, request)
+
+except Exception as error:
+
+    print(f"mylib-tag: {filename}: {error}", file=sys.stderr)
+    sys.exit(2)
+
+PYTHON

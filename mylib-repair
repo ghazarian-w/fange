@@ -1,0 +1,796 @@
+#!/usr/bin/env bash
+
+exec python3 -X utf8 - "$@" <<'PYTHON'
+
+import argparse
+import csv
+import fcntl
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+
+from collections import Counter
+from datetime import datetime
+from pathlib import Path
+
+from mutagen import File, MutagenError
+from mutagen.mp3 import MP3
+from mutagen.id3 import ID3, ID3NoHeaderError
+from mutagen.flac import FLAC
+
+
+# ============================================================
+# Configuration
+# ============================================================
+
+HOME = Path.home()
+
+LIBRARY = (HOME / "Musique/Level_0").resolve()
+BACKUPS = (HOME / "TMPBACK").resolve()
+
+CONVERT = {".wav", ".m4a", ".ogg", ".oga"}
+
+REMOTE_ROOTS = (
+    "/home/storage/WARES/Level_0/",
+    "/home/storage/WARES/NewMusic/Group XIV/"
+)
+
+CSV_FILES = (
+    HOME / "results.csv",
+    HOME / "review_vggish.csv"
+)
+
+ENRICH = HOME / "bin/mylib-enrich"
+
+stats = Counter()
+translations = {}
+
+
+# ============================================================
+# Arguments
+# ============================================================
+
+parser = argparse.ArgumentParser(prog="mylib-repair")
+
+parser.add_argument(
+    "directory",
+    nargs="?",
+    type=Path,
+    default=LIBRARY
+)
+
+parser.add_argument(
+    "--apply",
+    action="store_true",
+    help="Actually repair files and filenames"
+)
+
+parser.add_argument(
+    "--retry-voices",
+    action="store_true",
+    help="Retry Essentia enrichment on repaired audio"
+)
+
+args = parser.parse_args()
+
+root = args.directory.expanduser().resolve()
+
+if not root.is_dir() or root == Path("/"):
+    parser.error("Invalid music directory")
+
+if root == BACKUPS or root in BACKUPS.parents or BACKUPS in root.parents:
+    parser.error("Music directory and backup directory must be separate")
+
+for dependency in ("ffmpeg", "ffprobe", "mv"):
+    if not shutil.which(dependency):
+        parser.error(f"Missing dependency: {dependency}")
+
+if args.retry_voices:
+
+    if root != LIBRARY and LIBRARY not in root.parents:
+        parser.error("--retry-voices requires your actual music collection")
+
+    for path in (*CSV_FILES, ENRICH):
+        if not path.is_file():
+            parser.error(f"Missing: {path}")
+
+    if not os.access(ENRICH, os.X_OK):
+        parser.error(f"Not executable: {ENRICH}")
+
+
+if args.apply:
+
+    BACKUPS.mkdir(parents=True, exist_ok=True)
+
+    lock = os.open(BACKUPS, os.O_RDONLY | os.O_DIRECTORY)
+
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        sys.exit("Another repair operation is running")
+
+    timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+
+    archive = Path(tempfile.mkdtemp(
+        prefix=f"mylib-repair-{timestamp}-",
+        dir=BACKUPS
+    ))
+
+    print(f"Backup directory: {archive}")
+
+print(f"Music directory:  {root}")
+print(f"Mode:             {'APPLY' if args.apply else 'DRY RUN'}")
+print(flush=True)
+
+
+# ============================================================
+# General utilities
+# ============================================================
+
+def problem(path, error):
+
+    stats["errors"] += 1
+
+    print(
+        f"SKIPPED | {str(path)!r} | {error}",
+        file=sys.stderr,
+        flush=True
+    )
+
+
+def execute(*command, strict=False):
+
+    result = subprocess.run(
+        command,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE
+    )
+
+    message = result.stderr.decode("utf-8", errors="replace").strip()
+
+    if result.returncode or (strict and message):
+
+        raise RuntimeError(
+            message[-1000:] or
+            f"{command[0]} exited with status {result.returncode}"
+        )
+
+    return result.stdout
+
+
+def move_new(source, destination):
+
+    # GNU mv -n refuses to overwrite existing destinations.
+
+    if os.path.lexists(destination):
+        raise FileExistsError(f"Destination exists: {destination}")
+
+    execute("mv", "-nT", "--", source, destination)
+
+    if os.path.lexists(source):
+        raise RuntimeError(f"Could not move to {destination}")
+
+
+def signature(path):
+
+    info = path.lstat()
+
+    return (
+        info.st_dev,
+        info.st_ino,
+        info.st_nlink,
+        info.st_size,
+        info.st_mtime_ns,
+        info.st_ctime_ns
+    )
+
+
+# ============================================================
+# UTF-8 filename and directory repair
+# ============================================================
+
+def decode_byte(match):
+
+    # Python represents undecodable filesystem bytes through
+    # surrogate escapes when running in UTF-8 mode.
+
+    byte = ord(match.group()) - 0xDC00
+
+    try:
+        return bytes([byte]).decode("cp1252")
+
+    except UnicodeDecodeError:
+
+        # Some byte values are undefined in CP1252.
+        # Preserve their numerical identity instead of
+        # replacing them with an ambiguous question mark.
+
+        return f"_x{byte:02X}_"
+
+
+def normalize(path):
+
+    repaired = re.sub(
+        r"[\udc80-\udcff]",
+        decode_byte,
+        path.name
+    )
+
+    if repaired == path.name:
+        return path
+
+    destination = path.with_name(repaired)
+
+    if os.path.lexists(destination):
+        raise FileExistsError(f"UTF-8 name already exists: {destination}")
+
+    print(
+        f"UTF8 | {str(path)!r} -> {repaired}",
+        flush=True
+    )
+
+    if args.apply:
+        move_new(path, destination)
+
+    stats["renamed"] += 1
+
+    return destination if args.apply else path
+
+
+def entries(directory, names):
+
+    for name in names:
+
+        path = directory / name
+
+        if path.is_symlink() or name.startswith(".mylib-"):
+            continue
+
+        try:
+            if path.is_file() or path.is_dir():
+                yield normalize(path)
+
+        except Exception as error:
+            problem(path, error)
+
+
+# ============================================================
+# Audio inspection
+#
+# Measure decoded sample counts rather than requiring
+# bit-for-bit identical floating-point samples.
+# ============================================================
+
+def inspect_audio(path, strict=False):
+
+    output = execute(
+        "ffprobe",
+        "-v", "error",
+        "-show_entries",
+        "stream=codec_type,codec_name,sample_rate,sample_fmt,channels"
+        ":stream_disposition=attached_pic"
+        ":frame=nb_samples",
+        "-of", "json",
+        path,
+        strict=strict
+    )
+
+    information = json.loads(output)
+
+    streams = information.get("streams", [])
+
+    audio = [
+        stream for stream in streams
+        if stream.get("codec_type") == "audio"
+    ]
+
+    if len(audio) != 1:
+        raise ValueError(f"Expected one audio stream, found {len(audio)}")
+
+    for stream in streams:
+
+        if (
+            stream.get("codec_type") == "video"
+            and not stream.get("disposition", {}).get("attached_pic")
+        ):
+            raise ValueError("Contains actual video, not just cover artwork")
+
+    stream = audio[0]
+
+    samples = sum(
+        int(frame.get("nb_samples", 0))
+        for frame in information.get("frames", [])
+    )
+
+    if not samples:
+        raise ValueError("No decodable audio samples")
+
+    return {
+        "codec": stream["codec_name"],
+        "format": stream.get("sample_fmt", ""),
+        "rate": int(stream["sample_rate"]),
+        "channels": int(stream["channels"]),
+        "samples": samples
+    }
+
+
+def verify_audio(before, after):
+
+    for key in ("rate", "channels"):
+
+        if before[key] != after[key]:
+            raise ValueError(f"Unexpected change in {key}")
+
+    difference = abs(before["samples"] - after["samples"])
+
+    # Maximum discrepancy: 100 ms or 1% of the source,
+    # whichever is smaller.
+
+    tolerance = max(1, min(
+        before["rate"] // 10,
+        before["samples"] // 100
+    ))
+
+    if difference > tolerance:
+
+        seconds = difference / before["rate"]
+
+        raise ValueError(f"Duration discrepancy: {seconds:.4f} seconds")
+
+
+# ============================================================
+# Personal metadata preservation
+# ============================================================
+
+def source_tags(path):
+
+    try:
+        audio = File(str(path))
+
+        if audio is not None:
+            return audio.tags
+
+    except MutagenError:
+        pass
+
+    # An MP3 can have readable ID3 tags even when Mutagen
+    # cannot locate its MPEG audio frames.
+
+    try:
+        return ID3(str(path))
+
+    except ID3NoHeaderError:
+        return None
+
+
+def personal_tags(tags):
+
+    result = {}
+
+    if tags is None:
+        return result
+
+    for original, values in tags.items():
+
+        key = original.rsplit(":", 1)[-1].upper()
+
+        if not key.startswith("MYLIB_"):
+            continue
+
+        if hasattr(values, "text"):
+            values = values.text
+
+        if isinstance(values, (str, bytes)):
+            values = [values]
+
+        converted = [
+            value.decode("utf-8")
+            if isinstance(value, bytes)
+            else str(value)
+            for value in values
+        ]
+
+        if key in result and result[key] != converted:
+            raise ValueError(f"Conflicting values for {key}")
+
+        result[key] = converted
+
+    return result
+
+
+def restore_flac_tags(path, personal):
+
+    if not personal:
+        return
+
+    audio = FLAC(str(path))
+
+    for key, values in personal.items():
+        audio[key] = values
+
+    audio.save()
+
+
+def verify_personal_tags(path, expected):
+
+    audio = File(str(path))
+
+    if audio is None:
+        raise ValueError("Mutagen cannot read repaired file")
+
+    actual = personal_tags(audio.tags)
+
+    for key, values in expected.items():
+
+        if actual.get(key) != values:
+            raise ValueError(f"Personal metadata lost: {key}")
+
+
+# ============================================================
+# FFmpeg conversion and recovery
+# ============================================================
+
+def convert(source, destination, information, mp3=False):
+
+    command = [
+        "ffmpeg",
+        "-nostdin",
+        "-v", "error",
+        "-xerror",
+        "-n",
+        "-i", source,
+
+        # Audio and embedded cover artwork.
+        "-map", "0:a:0",
+        "-map", "0:v?",
+
+        # Global and audio-stream metadata.
+        "-map_metadata", "0",
+        "-map_metadata", "0:s:a:0",
+
+        "-c:v", "copy",
+        "-disposition:v", "attached_pic"
+    ]
+
+    if mp3:
+
+        # Rebuild MP3 container without re-encoding audio.
+
+        command += [
+            "-c:a", "copy",
+            "-id3v2_version", "4"
+        ]
+
+    elif information["codec"] == "flac":
+
+        # Already FLAC audio inside another container.
+        command += ["-c:a", "copy"]
+
+    else:
+
+        command += [
+            "-c:a", "flac",
+            "-compression_level", "5"
+        ]
+
+        if information["format"] in ("u8", "u8p", "s16", "s16p"):
+
+            command += ["-sample_fmt", "s16"]
+
+        else:
+
+            command += [
+                "-sample_fmt", "s32",
+                "-bits_per_raw_sample", "24"
+            ]
+
+    execute(*command, destination)
+
+
+# ============================================================
+# Protected installation
+# ============================================================
+
+def install(source, temporary, destination, original):
+
+    if signature(source) != original:
+        raise RuntimeError("Original changed during repair")
+
+    if destination != source and os.path.lexists(destination):
+        raise FileExistsError(f"Destination exists: {destination}")
+
+    backup = archive / "originals" / source.relative_to(root)
+
+    backup.parent.mkdir(parents=True, exist_ok=True)
+
+    # Preserve ordinary file permissions.
+    temporary.chmod(source.stat().st_mode & 0o777)
+
+    # First secure the original, then install its replacement.
+
+    move_new(source, backup)
+
+    try:
+        move_new(temporary, destination)
+
+    except BaseException:
+
+        if not os.path.lexists(source):
+            move_new(backup, source)
+
+        raise
+
+
+# ============================================================
+# Individual music repair
+# ============================================================
+
+def repair(source):
+
+    extension = source.suffix.lower()
+
+    if extension not in CONVERT and extension != ".mp3":
+        return
+
+    stats["inspected"] += 1
+    stats[extension] += 1
+
+    if stats["inspected"] % 1000 == 0:
+        print(f"Inspected {stats['inspected']:,} files...", flush=True)
+
+    original = signature(source)
+
+    legacy = False
+
+    if extension == ".mp3":
+
+        try:
+
+            audio = MP3(str(source))
+            tags = audio.tags
+
+            # Compatible MP3s need no intervention.
+            if tags is None or tags.version[:2] in ((2, 3), (2, 4)):
+                stats["healthy_mp3"] += 1
+                return
+
+            legacy = True
+
+        except MutagenError:
+
+            # Do not assume that a .mp3 actually contains MP3.
+            stats["suspect_mp3"] += 1
+
+    if original[2] != 1:
+        raise ValueError("Hard-linked file")
+
+    before = inspect_audio(source)
+
+    keep_mp3 = extension == ".mp3" and before["codec"] == "mp3"
+
+    destination = source if keep_mp3 else source.with_suffix(".flac")
+
+    if destination != source and os.path.lexists(destination):
+        raise FileExistsError(f"Destination exists: {destination}")
+
+    if keep_mp3:
+        operation = "upgrade" if legacy else "remux"
+    else:
+        operation = "flac"
+
+    if not args.apply:
+
+        stats[operation] += 1
+
+        print(
+            f"WOULD {operation.upper()} | "
+            f"{before['codec']} | {source}",
+            flush=True
+        )
+
+        return
+
+    tags = source_tags(source)
+    personal = personal_tags(tags)
+
+    with tempfile.TemporaryDirectory(
+        prefix=".mylib-repair-",
+        dir=source.parent
+    ) as directory:
+
+        temporary = Path(directory) / (
+            "repaired.mp3" if keep_mp3 else "repaired.flac"
+        )
+
+        if keep_mp3 and legacy:
+
+            # The audio bytes themselves are never re-encoded.
+            shutil.copyfile(source, temporary)
+
+        else:
+
+            convert(source, temporary, before, mp3=keep_mp3)
+
+        if keep_mp3:
+
+            if isinstance(tags, ID3):
+                tags.update_to_v24()
+                tags.save(str(temporary), v2_version=4)
+
+            repaired = MP3(str(temporary))
+
+            if (
+                repaired.tags is not None
+                and repaired.tags.version[:2] != (2, 4)
+            ):
+                raise ValueError("ID3 upgrade failed")
+
+        else:
+
+            restore_flac_tags(temporary, personal)
+
+        after = inspect_audio(temporary, strict=True)
+
+        expected_codec = "mp3" if keep_mp3 else "flac"
+
+        if after["codec"] != expected_codec:
+            raise ValueError("Unexpected output codec")
+
+        verify_audio(before, after)
+        verify_personal_tags(temporary, personal)
+
+        install(source, temporary, destination, original)
+
+    stats[operation] += 1
+
+    print(
+        f"{operation.upper()} | {before['codec']} | {destination}",
+        flush=True
+    )
+
+    # Record extension changes for historical Essentia results.
+
+    if args.retry_voices:
+
+        for prefix in REMOTE_ROOTS:
+
+            old = prefix + str(source.relative_to(LIBRARY))
+            new = prefix + str(destination.relative_to(LIBRARY))
+
+            translations[old] = new
+
+
+# ============================================================
+# Recursive traversal
+#
+# Repair directory names before descending into them.
+# Repair filenames before attempting audio conversion.
+# ============================================================
+
+def traversal_error(error):
+    problem(error.filename, error)
+
+
+for directory, directories, filenames in os.walk(
+    root,
+    topdown=True,
+    followlinks=False,
+    onerror=traversal_error
+):
+
+    directory = Path(directory)
+
+    directories[:] = [
+        path.name for path in entries(directory, directories)
+    ]
+
+    for path in entries(directory, filenames):
+
+        try:
+            repair(path)
+
+        except Exception as error:
+            problem(path, error)
+
+
+# ============================================================
+# Optional historical Essentia retry
+# ============================================================
+
+def retry_voices():
+
+    directory = archive / "voice-results"
+    directory.mkdir()
+
+    filtered = []
+
+    for original in CSV_FILES:
+
+        destination = directory / original.name
+        filtered.append(destination)
+
+        with original.open(
+            encoding="utf-8-sig", newline=""
+        ) as source, destination.open(
+            "w", encoding="utf-8", newline=""
+        ) as target:
+
+            delimiter = "\t" if "\t" in source.readline() else ","
+            source.seek(0)
+
+            reader = csv.reader(source, delimiter=delimiter)
+            writer = csv.writer(target)
+
+            header = next(reader)
+            column = header.index("path")
+
+            writer.writerow(header)
+
+            for row in reader:
+
+                if len(row) <= column:
+                    continue
+
+                if row[column] in translations:
+
+                    row[column] = translations[row[column]]
+                    writer.writerow(row)
+
+    print("\nRetrying voice enrichment...", flush=True)
+
+    result = subprocess.run([
+        ENRICH,
+        LIBRARY,
+        "--voices", *filtered,
+        "--apply"
+    ])
+
+    if result.returncode:
+        problem(directory, "Voice enrichment reported problems")
+
+
+# ============================================================
+# Final report
+# ============================================================
+
+print()
+print("================ REPAIR REPORT ================")
+print()
+
+for extension in (".mp3", ".wav", ".m4a", ".ogg", ".oga"):
+    print(f"Found {extension:6s}             {stats[extension]:9,d}")
+
+print()
+print(f"Healthy MP3s:           {stats['healthy_mp3']:9,d}")
+print(f"Suspect MP3s:           {stats['suspect_mp3']:9,d}")
+print(f"ID3 upgrades:           {stats['upgrade']:9,d}")
+print(f"MP3 remuxes:            {stats['remux']:9,d}")
+print(f"FLAC conversions:       {stats['flac']:9,d}")
+print(f"UTF-8 name repairs:     {stats['renamed']:9,d}")
+print(f"Problems:               {stats['errors']:9,d}")
+print()
+
+if args.apply:
+
+    print(f"Originals stored in: {archive / 'originals'}", flush=True)
+
+    if args.retry_voices and translations:
+
+        try:
+            retry_voices()
+
+        except Exception as error:
+            problem(archive, error)
+
+else:
+
+    print("Dry run complete. No files modified.")
+
+sys.exit(1 if stats["errors"] else 0)
+
+PYTHON

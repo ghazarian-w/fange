@@ -2,7 +2,7 @@
 
 **Fange** is a lightweight suite of command-line tools for managing multi-level music ratings (`0`–`4`) directly inside audio file metadata (`FANGE_*` tags) and keeping M3U playlists in sync with your library.
 
-> Formerly known as `mylib` / `sortaudacious.sh`.
+> Formerly `sortaudacious.sh`.
 
 ## Project Layout
 
@@ -55,8 +55,6 @@ Ensure `~/.local/bin` (or your chosen `$PREFIX/bin`) is on your `PATH`.
 | `fange-identify` | Assign persistent `FANGE_ID` UUIDs to audio files missing one |
 | `fange-audit` | Read-only inspection and validation of embedded `FANGE_*` metadata |
 | `fange-enrich` | Bulk-apply metadata (e.g. evaluation dates, vocal scores) from CSV/options |
-| `fange-migrate` | Migrate playlist-based ratings into embedded `FANGE_LEVEL` tags |
-| `fange-migrate-tags` | Fast parallel migration of embedded `MYLIB_*` tags to `FANGE_*` (`--jobs`, `--dry-run`/`--apply`, `--delete-old`) |
 | `fange-repair` | Repair and reconcile library metadata issues |
 | `fange-sanitize` | Strip `FANGE_*` metadata from disposable copies of music files |
 | `fange-sort` | Player-independent front-end (Quod Libet + Audacious, one shortcut set): rate/delete the playing song and advance (replaces the legacy Audacious script) |
@@ -76,9 +74,11 @@ Environment variables take precedence over the config file. Key variables:
 
 ## Player front-ends
 
-- `legacy/Audacious.sh` — the original Audacious hotkey/dialog script,
-  archived verbatim (only `mylib-rate` → `fange-rate` and the `MYLIB:`
-  notification prefix were renamed). Kept for reference; not installed.
+- `legacy/` — archived, not installed: `Audacious.sh` (the original
+  Audacious hotkey/dialog script, kept verbatim except renamed to call
+  Fange), `SharedFunctions`, and the one-time migration tools
+  `fange-migrate` / `fange-migrate-tags` (migration completed; kept
+  only for reference).
 - `fange-sort` — one player-independent script (Quod Libet via its CLI,
   Audacious via `audtool`) with the two original sorting workflows and
   a single shortcut set for both players. The player is chosen by, in
@@ -151,8 +151,6 @@ Fange stores personal metadata in standard custom tags prefixed with `FANGE_`:
 - `FANGE_VOCAL_*` — optional vocal classification metadata used by `fange-enrich`
 - `FANGE_VOCAL_BOOL` — definitive voice decision (`true`/`false`), set from the dialog's *Voix* group
 - `FANGE_ENERGY` — energy classification (`low`/`medium`/`high`), set from the dialog's *Énergie* group
-
-> If you have existing files tagged with the old `MYLIB_*` prefix, `fange-migrate` can be used as the starting point for migrating ratings into `FANGE_*`.
 
 ## License
 

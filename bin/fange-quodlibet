@@ -541,6 +541,17 @@ acquire_dialog_lock() {
     die "Another fange-quodlibet dialog is already running"
 }
 
+dialog_failure() {
+    # Dialog startup/runtime failures must never be silent: the
+    # dialog is launched by the song-ended plugin with no terminal
+    # attached, so a missing binary/GI binding would otherwise
+    # look like "no window appears and nothing happens".
+    local message=$1
+    printf 'fange-quodlibet: %s\n' "$message" >&2
+    notify_user "FANGE: dialog failed" "$message" critical
+    log_action "DIALOG ERROR: $message" || true
+}
+
 prompt_dialog() {
     # Was: the no-argument Zenity branch, now driven by the GTK
     # fange-dialog program (Niveau/Voix/Energie radio groups, see
@@ -564,10 +575,21 @@ prompt_dialog() {
     # are updated, but the song stays in the queue and gets no
     # counter credit. A save with everything empty is a no-op.
     local target=${1:-}
-    local now='' title='' selection=''
+    local now='' title='' selection='' err_text=''
     local level='' vocal='' energy=''
-    [[ -x $dialog_bin ]] ||
-        die "GTK dialog not found: $dialog_bin (set FANGE_DIALOG_BIN; needs python3-gi gir1.2-gtk-3.0)"
+    local dialog_status=0 dialog_err=''
+
+    # Fall back to PATH when the sibling binary is missing (e.g. a
+    # --copy install made before fange-dialog existed), unless
+    # FANGE_DIALOG_BIN was set explicitly.
+    if [[ ! -x $dialog_bin && -z ${FANGE_DIALOG_BIN:-} ]] &&
+       command -v fange-dialog >/dev/null 2>&1; then
+        dialog_bin=$(command -v fange-dialog)
+    fi
+    if [[ ! -x $dialog_bin ]]; then
+        dialog_failure "GTK dialog not found or not executable: $dialog_bin — re-run ./install.sh in the Fange repo (or set FANGE_DIALOG_BIN)"
+        return 1
+    fi
 
     acquire_dialog_lock
 
@@ -586,7 +608,23 @@ prompt_dialog() {
     fi
     [[ -n $title ]] || title=${target##*/}
 
-    selection=$("$dialog_bin" --target "$target" --title "$title") || return 0
+    # Exit codes: 0 = a selection was printed, 1 = user cancelled
+    # (silent, as before), anything else = dialog failure such as
+    # missing Gtk bindings. Failures are surfaced, not swallowed.
+    dialog_err=$(mktemp "${TMPDIR:-/tmp}/fange-dialog.XXXXXX")
+    selection=$("$dialog_bin" --target "$target" --title "$title" 2>"$dialog_err") ||
+        dialog_status=$?
+    if (( dialog_status != 0 )); then
+        err_text=$(head -n 3 "$dialog_err" | tr '\n' ' ' | sed 's/  */ /g; s/ *$//' | cut -c 1-300)
+        rm -f -- "$dialog_err"
+        # 1 = cancelled; 137/143 = killed by a newer dialog launch
+        # (latest-wins single instance), which is not an error.
+        (( dialog_status == 1 || dialog_status == 137 || dialog_status == 143 )) && return 0
+        [[ -n $err_text ]] || err_text="fange-dialog exited with status $dialog_status"
+        dialog_failure "$err_text"
+        return 1
+    fi
+    rm -f -- "$dialog_err"
 
     case $selection in
         save:*)

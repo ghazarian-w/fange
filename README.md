@@ -94,7 +94,11 @@ Environment variables take precedence over the config file. Key variables:
     `FANGE_VOCAL_BOOL`/`FANGE_ENERGY` first); saving with only
     Voix/Énergie updates just those tags and leaves the song queued.
     *Réécouter* replays the pinned target song, even if Quod Libet
-    has already advanced to the next one.
+    has already advanced to the next one. If no dialog appears,
+    `fange-quodlibet` now shows a critical notification and logs
+    `DIALOG ERROR` to the action log — usually missing GTK bindings
+    (`python3-gi gir1.2-gtk-3.0`) or a stale `--copy` install made
+    before `fange-dialog` existed (re-run `./install.sh`).
   - *Hotkey mode* (`-0`…`-4`, `-F`, `-D`, `-K`, `-C`): applies at any
     moment to the currently playing song, so the guard **does**
     apply — actions are ignored until a song has played

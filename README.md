@@ -23,7 +23,7 @@
 - Bash 4+
 - Python 3.9+
 - [`mutagen`](https://mutagen.readthedocs.io/) (`python3 -m pip install -r requirements.txt`)
-- Python GTK bindings (GTK 4 preferred, GTK 3 fallback) — only for the `fange-quodlibet` dialog mode: Debian/Ubuntu `python3-gi gir1.2-gtk-3.0`, Arch `python-gobject gtk4`
+- Python GTK bindings (GTK 4 preferred, GTK 3 fallback) — only for the `fange-sort` dialog mode: Debian/Ubuntu `python3-gi gir1.2-gtk-3.0`, Arch `python-gobject gtk4`
 
 ## Installation
 
@@ -59,8 +59,9 @@ Ensure `~/.local/bin` (or your chosen `$PREFIX/bin`) is on your `PATH`.
 | `fange-migrate-tags` | Fast parallel migration of embedded `MYLIB_*` tags to `FANGE_*` (`--jobs`, `--dry-run`/`--apply`, `--delete-old`) |
 | `fange-repair` | Repair and reconcile library metadata issues |
 | `fange-sanitize` | Strip `FANGE_*` metadata from disposable copies of music files |
-| `fange-quodlibet` | Quod Libet front-end: rate/favourite/delete the playing song and advance (replaces the legacy Audacious script) |
-| `fange-dialog` | GTK rating dialog used by `fange-quodlibet` dialog mode (Niveau/Voix/Énergie radio groups; usually not run directly) |
+| `fange-sort` | Player-independent front-end (Quod Libet + Audacious, one shortcut set): rate/favourite/delete the playing song and advance (replaces the legacy Audacious script) |
+| `fange-quodlibet` | Compatibility shim forcing the Quod Libet backend of `fange-sort` (keeps existing plugins/xbindkeys entries working) |
+| `fange-dialog` | GTK rating dialog used by `fange-sort` dialog mode (Niveau/Voix/Énergie radio groups; usually not run directly) |
 
 Run any command with `--help` for detailed usage.
 
@@ -78,9 +79,16 @@ Environment variables take precedence over the config file. Key variables:
 - `legacy/Audacious.sh` — the original Audacious hotkey/dialog script,
   archived verbatim (only `mylib-rate` → `fange-rate` and the `MYLIB:`
   notification prefix were renamed). Kept for reference; not installed.
-- `fange-quodlibet` — the from-scratch Quod Libet equivalent, with the
-  two original sorting workflows:
-  - *Dialog (song-end) mode* (`fange-quodlibet`, or `--dialog [--target FILE]`
+- `fange-sort` — one player-independent script (Quod Libet via its CLI,
+  Audacious via `audtool`) with the two original sorting workflows and
+  a single shortcut set for both players. The player is chosen by, in
+  order: a leading `--from-quodlibet` / `--from-audacious` argument
+  (song-end hooks always pass this, so no detection is needed then),
+  `FANGE_PLAYER`, or auto-detection (probes both players; if both are
+  running, whichever is playing wins). Existing xbindkeys entries can
+  simply point at `fange-sort` with the same flags — or keep calling
+  `fange-quodlibet`, the compatibility shim that forces Quod Libet.
+  - *Dialog (song-end) mode* (`fange-sort`, or `--dialog [--target FILE]`
     for a song-ended plugin/hook): the GTK `fange-dialog` window with the
     target file pinned and shown, only one dialog at a time, and **no**
     minimum-played guard — the song has just ended, so it has been heard
@@ -96,21 +104,32 @@ Environment variables take precedence over the config file. Key variables:
     `FANGE_VOCAL_BOOL`/`FANGE_ENERGY` first); saving with the level
     left at `—` is tags-only: only Voix/Énergie change, `FANGE_LEVEL`
     is untouched and the song is not sorted (it stays queued).
-    *Réécouter* replays the pinned target song, even if Quod Libet
+    *Réécouter* replays the pinned target song, even if the player
     has already advanced to the next one. If no dialog appears,
-    `fange-quodlibet` now shows a critical notification and logs
+    `fange-sort` shows a critical notification and logs
     `DIALOG ERROR` to the action log — usually missing GTK bindings
     (`python3-gi gir1.2-gtk-3.0`) or a stale `--copy` install made
     before `fange-dialog` existed (re-run `./install.sh`).
+    Song-end hook commands:
+    - Quod Libet (song-ended plugin): `fange-sort --from-quodlibet --dialog --target <ended-file>`
+      (plugins still calling `fange-quodlibet` keep working via the shim)
+    - Audacious: enable the *Song Change* plugin (Preferences → Plugins →
+      General) and set *Command to run toward the end of a song* to
+      `fange-sort --from-audacious --dialog --target "%f"`
+      (`%f` is the ending song; `file://` URIs returned by Audacious are
+      normalized automatically). As with the legacy script, repeat-one
+      makes the ended song the current one when the dialog acts.
   - *Hotkey mode* (`-0`…`-4`, `-F`, `-D`, `-K`, `-C`): applies at any
     moment to the currently playing song, so the guard **does**
     apply — actions are ignored until a song has played
     `FANGE_MIN_PLAY_SECONDS` (default 5), so a shortcut pressed just
     after the track changed cannot rate the next song by accident.
-  Sorted songs are unqueued (`--unqueue`), so they cannot come up
-  again in the sorting session; level playlists are regenerated
-  from tags with `fange-rebuild`. `--restore-last` enqueues the
-  last sorted song again so it can be re-heard and re-sorted. Every
+  Sorted songs are removed from the evaluation queue/playlist
+  (Quod Libet `--unqueue`, Audacious playlist delete), so they
+  cannot come up again in the sorting session; level playlists
+  are regenerated from tags with `fange-rebuild`. `--restore-last`
+  puts the last sorted song back and plays it, so it can be
+  re-heard and re-sorted. Every
   sorted song bumps the counter and credits sorting time
   (`FANGE_SORTED_CREDIT_SECONDS` → `FANGE_SORTED_TIME_FILE`, the
   file the leisure-time counter reads).

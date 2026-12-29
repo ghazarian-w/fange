@@ -18,7 +18,13 @@
 # Colon-separated CSV files to update during fange-repair
 # FANGE_CSV_FILES="$HOME/results.csv:$HOME/review.csv"
 
-# --- Quod Libet integration (fange-quodlibet) ---
+# --- Player front-end (fange-sort) ---
+# Which player to drive when no --from-quodlibet/--from-audacious
+# argument is given (song-end hooks always pass one explicitly).
+# Unset = auto-detect which of Quod Libet / Audacious is running.
+# FANGE_PLAYER="quodlibet"
+# FANGE_AUDTOOL_BIN="audtool"
+#
 # State directory for log / sorted counter / Last.log / Currentlyplaying.txt
 # FANGE_STATE_DIR="$HOME/.local/state/fange"
 #

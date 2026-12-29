@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 
 die() {
-    printf 'mylib-migrate: %s\n' "$*" >&2
+    printf 'fange-migrate: %s\n' "$*" >&2
     exit 2
 }
 
@@ -9,7 +9,7 @@ die() {
 # Arguments and configuration
 # ------------------------------------------------------------
 
-usage="Usage: mylib-migrate [--dry-run|--apply] [PLAYLIST_DIRECTORY]"
+usage="Usage: fange-migrate [--dry-run|--apply] [PLAYLIST_DIRECTORY]"
 mode=dry-run
 
 case "${1-}" in
@@ -20,10 +20,17 @@ case "${1-}" in
 esac
 
 if (( $# == 0 )); then
-    source "$HOME/bin/SharedFunctions" ||
-        die "Cannot load SharedFunctions"
+    config_file="${FANGE_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/fange/config}"
+    if [[ -r $config_file ]]; then
+        # shellcheck disable=SC1090
+        source "$config_file" || die "Cannot load config: $config_file"
+    fi
 
-    set -- "${RFo:-}"
+    playlist_dir="${FANGE_PLAYLIST_DIR:-${RFo:-}}"
+    [[ -n $playlist_dir ]] ||
+        die "Playlist directory not specified. Pass PLAYLIST_DIRECTORY or set FANGE_PLAYLIST_DIR."
+
+    set -- "$playlist_dir"
 fi
 
 set -euo pipefail
@@ -31,7 +38,7 @@ set -euo pipefail
 [[ $# == 1 && -d $1 ]] || die "$usage"
 
 directory=$1
-tag="$(dirname -- "${BASH_SOURCE[0]}")/mylib-tag"
+tag="$(dirname -- "${BASH_SOURCE[0]}")/fange-tag"
 
 [[ -x $tag ]] || die "Cannot execute: $tag"
 
@@ -116,7 +123,7 @@ for path in "${!ratings[@]}"; do
     # Distinguish absent metadata from metadata reading errors.
 
     status=0
-    existing=$("$tag" get "$path" MYLIB_LEVEL) || status=$?
+    existing=$("$tag" get "$path" FANGE_LEVEL) || status=$?
 
     case "$status" in
 
@@ -149,11 +156,11 @@ for path in "${!ratings[@]}"; do
 
     esac
 
-    # mylib-tag handles protected writing and verification.
+    # fange-tag handles protected writing and verification.
 
     if [[ $mode == apply ]]; then
 
-        if ! "$tag" set "$path" MYLIB_LEVEL "$level"; then
+        if ! "$tag" set "$path" FANGE_LEVEL "$level"; then
             printf 'WRITE FAILED | %s\n' "$path" >&2
             ((++errors))
             continue

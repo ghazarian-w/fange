@@ -3,7 +3,7 @@
 set -euo pipefail
 
 die() {
-    printf 'mylib-rate: %s\n' "$*" >&2
+    printf 'fange-rate: %s\n' "$*" >&2
     exit 2
 }
 
@@ -12,7 +12,7 @@ die() {
 # ------------------------------------------------------------
 
 (( $# == 2 || $# == 3 )) ||
-    die "Usage: mylib-rate FILE LEVEL [PLAYLIST_DIRECTORY]"
+    die "Usage: fange-rate FILE LEVEL [PLAYLIST_DIRECTORY]"
 
 level=$2
 
@@ -22,7 +22,7 @@ level=$2
 [[ -f $1 && ! -L $1 ]] ||
     die "Expected a regular, non-symbolic file: $1"
 
-# Use the same absolute filepath representation as mylib-rebuild.
+# Use the same absolute filepath representation as fange-rebuild.
 
 IFS= read -r -d '' song < <(realpath -ez -- "$1") ||
     die "Cannot resolve filepath: $1"
@@ -34,17 +34,17 @@ if (( $# == 3 )); then
 
     out=$3
 
-elif [[ -n ${RFo:-} ]]; then
-
-    out=$RFo
-
 else
 
-    out=$(
-        set +u
-        source "$HOME/bin/SharedFunctions" >/dev/null || exit 1
-        printf '%s' "${RFo:-}"
-    ) || die "Cannot load SharedFunctions"
+    config_file="${FANGE_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/fange/config}"
+    if [[ -r $config_file ]]; then
+        # shellcheck disable=SC1090
+        source "$config_file" || die "Cannot load config: $config_file"
+    fi
+
+    out="${FANGE_PLAYLIST_DIR:-${RFo:-}}"
+    [[ -n $out ]] ||
+        die "Playlist directory not specified. Pass PLAYLIST_DIRECTORY or set FANGE_PLAYLIST_DIR."
 
 fi
 
@@ -53,21 +53,21 @@ fi
 export LC_ALL=C
 
 script=$(realpath -e -- "${BASH_SOURCE[0]}")
-tag="${script%/*}/mylib-tag"
+tag="${script%/*}/fange-tag"
 
 [[ -x $tag ]] || die "Cannot execute: $tag"
 
 today=$(date +%F)
 
 # ------------------------------------------------------------
-# Shared lock with mylib-rebuild
+# Shared lock with fange-rebuild
 # ------------------------------------------------------------
 
-exec 8>>"$out/.mylib-playlists.lock"
+exec 8>>"$out/.fange-playlists.lock"
 
 flock -n 8 || die "Another playlist operation is running"
 
-work=$(mktemp -d -- "$out/.mylib-rate.XXXXXXXX")
+work=$(mktemp -d -- "$out/.fange-rate.XXXXXXXX")
 
 trap 'rm -rf -- "$work"' EXIT
 
@@ -85,10 +85,10 @@ declare -a pending=()
 
 playlist_rows() {
 
-    MYLIB_TARGET="$song" awk -v operation="$1" '
+    FANGE_TARGET="$song" awk -v operation="$1" '
 
         BEGIN {
-            target = ENVIRON["MYLIB_TARGET"]
+            target = ENVIRON["FANGE_TARGET"]
         }
 
         {
@@ -174,8 +174,8 @@ stage_playlist "Unsorted.m3u" 0
 # ------------------------------------------------------------
 
 "$tag" set "$song" --ensure-id \
-    MYLIB_LEVEL "$level" \
-    MYLIB_EVALUATED_DATE "$today" ||
+    FANGE_LEVEL "$level" \
+    FANGE_EVALUATED_DATE "$today" ||
     die "Could not embed evaluation metadata"
     
 # ------------------------------------------------------------

@@ -1,0 +1,626 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+# fange-quodlibet -- Quod Libet equivalent of legacy/Audacious.sh
+# ============================================================
+# Two ways of sorting (mirroring the Audacious workflow):
+#
+# 1) Dialog / song-end mode -- launched when a song ends (by a
+#    Quod Libet plugin/hook, or by hand):
+#        fange-quodlibet
+#        fange-quodlibet --dialog [--target FILE]
+#    The target song is pinned when the dialog opens and shown in
+#    the dialog. No minimum-played guard applies: by construction
+#    the whole song has been heard. Only one dialog runs at a time.
+#    (QL may loop back to the same song or auto-advance meanwhile;
+#    that does not matter -- actions always apply to the pinned
+#    target and removal from the queue is by filename.)
+#
+# 2) Hotkey mode -- keyboard shortcuts, usable at any moment:
+#        fange-quodlibet -0 .. -4     rate current song, then advance
+#        fange-quodlibet -F           favourite current song, then advance
+#        fange-quodlibet -D           trash current song, then advance
+#        fange-quodlibet -K           drop current song without rating
+#        fange-quodlibet -C           record current song
+#    These DO apply the minimum-played guard: pressing a shortcut
+#    just after the song changed (heard < FANGE_MIN_PLAY_SECONDS)
+#    is ignored, so the next song is never rated by accident.
+#
+# Invariant: a sorted song is removed from the evaluation queue
+# (--unqueue), so it cannot be heard again in this sorting session,
+# even on shuffle. Level playlists are regenerated from the
+# embedded FANGE_LEVEL tags (fange-rebuild), not maintained here.
+# Playback is only advanced (--next) if the sorted song is still
+# the current one; a song that started meanwhile is never skipped.
+#
+# Every sorted/removed/favourited song bumps the sorted counter
+# and credits sorting time (legacy: addToTemp $scoreMus), which
+# the leisure-time counter reads.
+
+# ------------------------------------------------------------
+# Configuration (optional config file, environment overrides it)
+# ------------------------------------------------------------
+
+load_config() {
+    local config_file="${FANGE_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/fange/config}"
+    if [[ -r $config_file ]]; then
+        # shellcheck disable=SC1090
+        source "$config_file" || die "Cannot load config: $config_file"
+    fi
+}
+
+die() {
+    printf 'fange-quodlibet: %s\n' "$*" >&2
+    exit 2
+}
+
+usage() {
+    cat <<'EOF'
+Usage: fange-quodlibet [OPTION]
+       fange-quodlibet --dialog [--target FILE]
+
+Quod Libet front-end for Fange ratings.
+
+Dialog mode (song-end hook / manual, NO minimum-played guard,
+target pinned at launch and shown, only one dialog at a time):
+  (no argument)            Zenity dialog: 0-4, DELETE, RESTORE LAST, RÉÉCOUTER
+  --dialog [--target FILE] Same dialog, optionally pinning FILE as the
+                           target (e.g. the song that just ended,
+                           passed by a Quod Libet song-ended plugin)
+
+Hotkey mode (minimum-played guard applies):
+  -0, -1, -2, -3, -4       Rate current song, remove it, advance
+  -F, --favorite           Add current song to favourites, remove it, advance
+      --favorite-conservative
+                           Add to favourites, seek to end (no removal/advance)
+  -D, --delete             Trash current song file, then advance
+  -K, --keep               Remove current song without rating (skip)
+  -C, --current            Write current song to Currentlyplaying.txt
+      --restore-last       Put the last sorted song back in the queue
+                           and play it, so it can be re-heard/re-sorted
+      --replay             Restart current song
+  -h, --help               Show this help
+
+Sorting is meant to be played from the Quod Libet queue: sorted
+songs are unqueued, so they cannot come up again in the session.
+
+Configuration (config file or environment):
+  FANGE_PLAYLIST_DIR       M3U playlist directory (for fange-rate)
+  FANGE_STATE_DIR          Log/count/last state (default: ~/.local/state/fange)
+  FANGE_LOG_FILE           Action log (default: $FANGE_STATE_DIR/quodlibet.log)
+  FANGE_SORTED_COUNT_FILE  Sorted counter (default: $FANGE_STATE_DIR/Sortedmusiccount.txt)
+  FANGE_SORTED_TIME_FILE   Credited sorting-time file the leisure
+                           counter reads (default: $FANGE_STATE_DIR/tempCount.txt)
+  FANGE_SORTED_CREDIT_SECONDS
+                           Seconds credited per sorted song (legacy
+                           $scoreMus; empty/unset disables time credit)
+  FANGE_LAST_LOG           Last sorted file (default: $FANGE_STATE_DIR/Last.log)
+  FANGE_CURRENT_FILE       Current song file (default: $FANGE_STATE_DIR/Currentlyplaying.txt)
+  FANGE_FAVORITES_PLAYLIST Favourites M3U (default: $FANGE_PLAYLIST_DIR/Favorites.m3u)
+  FANGE_DIALOG_LOCK_FILE   Single-instance dialog lock (default: $FANGE_STATE_DIR/quodlibet-dialog.lock)
+  FANGE_MIN_PLAY_SECONDS   Hotkeys only: seconds that must have played
+                           before acting (default: 5)
+  FANGE_QUODLIBET_BIN      Quod Libet executable (default: quodlibet)
+  FANGE_RATE_BIN           fange-rate executable (default: sibling of this script)
+  FANGE_NOTIFICATION_MS    notify-send timeout (default: 9000)
+  FANGE_ZENITY_TALL        Zenity sizing flags (default: --height 5000)
+EOF
+}
+
+load_config
+
+script_path=$(realpath -e -- "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")
+script_dir=${script_path%/*}
+
+ql_bin="${FANGE_QUODLIBET_BIN:-quodlibet}"
+rate_bin="${FANGE_RATE_BIN:-$script_dir/fange-rate}"
+playlist_dir="${FANGE_PLAYLIST_DIR:-${RFo:-}}"
+state_dir="${FANGE_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/fange}"
+log_file="${FANGE_LOG_FILE:-$state_dir/quodlibet.log}"
+# Legacy SharedFunctions names are honoured as fallbacks so an
+# environment that still exports musicCount/tempCount/scoreMus
+# (e.g. hotkey launchers sourcing it) keeps interlocking exactly.
+sorted_count_file="${FANGE_SORTED_COUNT_FILE:-${musicCount:-$state_dir/Sortedmusiccount.txt}}"
+sorted_time_file="${FANGE_SORTED_TIME_FILE:-${tempCount:-$state_dir/tempCount.txt}}"
+sorted_credit_seconds="${FANGE_SORTED_CREDIT_SECONDS:-${scoreMus:-}}"
+last_log="${FANGE_LAST_LOG:-$state_dir/Last.log}"
+current_file="${FANGE_CURRENT_FILE:-$state_dir/Currentlyplaying.txt}"
+dialog_lock_file="${FANGE_DIALOG_LOCK_FILE:-$state_dir/quodlibet-dialog.lock}"
+min_play_seconds="${FANGE_MIN_PLAY_SECONDS:-5}"
+notif_duration="${FANGE_NOTIFICATION_MS:-9000}"
+# Intentionally word-split when used (may hold several flags).
+zenity_tall="${FANGE_ZENITY_TALL:---height 5000}"
+
+if [[ -n ${FANGE_FAVORITES_PLAYLIST:-} ]]; then
+    favorites_playlist=$FANGE_FAVORITES_PLAYLIST
+elif [[ -n $playlist_dir ]]; then
+    favorites_playlist="$playlist_dir/Favorites.m3u"
+else
+    favorites_playlist="$state_dir/Favorites.m3u"
+fi
+
+# ------------------------------------------------------------
+# Quod Libet helpers
+# ------------------------------------------------------------
+
+ql() {
+    command -v "$ql_bin" >/dev/null 2>&1 ||
+        die "Quod Libet command not found: $ql_bin (set FANGE_QUODLIBET_BIN)"
+    "$ql_bin" "$@"
+}
+
+current_filename() {
+    local result='' key='' value=''
+    result=$("$ql_bin" --print-playing '<~filename>' 2>/dev/null || true)
+    if [[ -n $result ]]; then
+        printf '%s' "$result"
+        return 0
+    fi
+
+    # Fallback: ~/.quodlibet/current is a key=value file.
+    local ql_current="${FANGE_QL_CURRENT_FILE:-$HOME/.quodlibet/current}"
+    if [[ -r $ql_current ]]; then
+        while IFS='=' read -r key value || [[ -n $key ]]; do
+            if [[ $key == '~filename' ]]; then
+                printf '%s' "$value"
+                return 0
+            fi
+        done < "$ql_current"
+    fi
+
+    return 1
+}
+
+current_title() {
+    local result=''
+    result=$("$ql_bin" --print-playing '<artist~title>' 2>/dev/null || true)
+    if [[ -n $result ]]; then
+        printf '%s' "$result"
+        return 0
+    fi
+    current_filename
+}
+
+elapsed_seconds() {
+    local raw='' part='' total=0
+    local -a parts=()
+
+    raw=$("$ql_bin" --print-playing '<~#elapsed>' 2>/dev/null || true)
+    raw=${raw//[[:space:]]/}
+    if [[ $raw =~ ^[0-9]+$ ]]; then
+        printf '%s' "$raw"
+        return 0
+    fi
+
+    raw=$("$ql_bin" --print-playing '<~elapsed>' 2>/dev/null || true)
+    raw=${raw//[[:space:]]/}
+    if [[ $raw =~ ^[0-9]+$ ]]; then
+        printf '%s' "$raw"
+        return 0
+    fi
+    if [[ $raw =~ ^[0-9]+(:[0-9]+)+$ ]]; then
+        IFS=':' read -ra parts <<< "$raw"
+        for part in "${parts[@]}"; do
+            total=$(( total * 60 + 10#$part ))
+        done
+        printf '%d' "$total"
+        return 0
+    fi
+
+    printf '0'
+}
+
+require_playing_long_enough() {
+    # Hotkey mode ONLY. Dialog mode hears the whole song by
+    # construction, so prompt_dialog never calls this.
+    local elapsed=''
+    [[ $min_play_seconds =~ ^[0-9]+$ ]] || die "Invalid FANGE_MIN_PLAY_SECONDS: $min_play_seconds"
+    (( min_play_seconds == 0 )) && return 0
+    elapsed=$(elapsed_seconds)
+    if (( elapsed <= min_play_seconds )); then
+        notify_user "FANGE: action ignored" \
+            "Only ${elapsed}s played (minimum ${min_play_seconds}s)"
+        return 1
+    fi
+}
+
+require_guard() {
+    # require_guard 1|0 -- 1 means hotkey mode, apply the guard.
+    [[ $1 == 1 ]] || return 0
+    require_playing_long_enough
+}
+
+# ------------------------------------------------------------
+# Notifications, logging, counter + sorting-time credit
+# ------------------------------------------------------------
+
+notify_user() {
+    local title=$1 body=${2:-} urgency=${3:-}
+    local -a args=(-t "$notif_duration")
+    [[ -n $urgency ]] && args+=(-u "$urgency")
+    args+=("$title")
+    [[ -n $body ]] && args+=("$body")
+
+    if command -v notify-send >/dev/null 2>&1; then
+        notify-send "${args[@]}" || true
+    else
+        printf '%s: %s\n' "$title" "$body" >&2
+    fi
+}
+
+log_action() {
+    local message=$1
+    mkdir -p -- "$(dirname -- "$log_file")"
+    printf '%s\n' "$message" >> "$log_file"
+}
+
+credit_sorted_time() {
+    # Was: addToTemp $scoreMus in SharedFunctions. Sorting is not
+    # leisure time, but it earns leisure time: add the configured
+    # credit to the temp-time file the leisure counter reads.
+    local current=0
+    [[ -n $sorted_credit_seconds ]] || return 0
+    [[ $sorted_credit_seconds =~ ^[0-9]+$ ]] ||
+        die "Invalid FANGE_SORTED_CREDIT_SECONDS: $sorted_credit_seconds"
+    (( sorted_credit_seconds == 0 )) && return 0
+    [[ -n $sorted_time_file ]] || return 0
+
+    mkdir -p -- "$(dirname -- "$sorted_time_file")"
+    if [[ -f $sorted_time_file ]]; then
+        current=$(cat -- "$sorted_time_file")
+        [[ $current =~ ^[0-9]+$ ]] || current=0
+    fi
+    printf '%d\n' $(( current + sorted_credit_seconds )) > "$sorted_time_file"
+}
+
+bump_sorted_count() {
+    # Counter + time credit, as in legacy removeFromList() and
+    # favoriteConservative(). Empty FANGE_SORTED_COUNT_FILE disables
+    # the counter; empty credit disables only the time credit.
+    local count=0
+    if [[ -n $sorted_count_file ]]; then
+        mkdir -p -- "$(dirname -- "$sorted_count_file")"
+        if [[ -f $sorted_count_file ]]; then
+            count=$(cat -- "$sorted_count_file")
+            [[ $count =~ ^[0-9]+$ ]] || count=0
+        fi
+        printf '%d\n' $(( count + 1 )) > "$sorted_count_file"
+    fi
+    credit_sorted_time
+}
+
+# ------------------------------------------------------------
+# Queue removal / advancing (was: removeFromList)
+# ------------------------------------------------------------
+
+playback_unchanged() {
+    local expected=$1 now=''
+    now=$(current_filename 2>/dev/null || true)
+    [[ $now == "$expected" ]]
+}
+
+unqueue_song() {
+    # Removal is by filename, so it is safe even if playback has
+    # already moved on to another song.
+    local fpath=$1
+    "$ql_bin" --unqueue="$fpath" >/dev/null 2>&1 || true
+}
+
+advance_if_current() {
+    # Only skip ahead if the sorted song is still playing. If the
+    # player already advanced (song-end hook) or looped back, the
+    # song now playing must not be skipped.
+    local fpath=$1
+    if playback_unchanged "$fpath"; then
+        ql --next >/dev/null 2>&1 || die "Failed to advance Quod Libet playback"
+        "$ql_bin" --play >/dev/null 2>&1 || true
+    fi
+    write_current >/dev/null 2>&1 || true
+}
+
+remove_from_evaluation() {
+    local fpath=$1
+    unqueue_song "$fpath"
+    advance_if_current "$fpath"
+}
+
+write_current() {
+    # Was: current()
+    local title=''
+    title=$(current_title 2>/dev/null || true)
+    [[ -n $title ]] || die "No song is currently playing in Quod Libet"
+    mkdir -p -- "$(dirname -- "$current_file")"
+    printf '%s\n' "$title" > "$current_file"
+}
+
+add_to_favorites() {
+    local fpath=$1
+    mkdir -p -- "$(dirname -- "$favorites_playlist")"
+    [[ -f $favorites_playlist ]] || : > "$favorites_playlist"
+    grep -Fxq -- "$fpath" "$favorites_playlist" 2>/dev/null && return 0
+    printf '%s\n' "$fpath" >> "$favorites_playlist"
+}
+
+# ------------------------------------------------------------
+# Actions. Each takes an explicit TARGET file (pinned by the
+# caller) and a GUARD flag (1 = hotkey mode, 0 = dialog mode).
+# ------------------------------------------------------------
+
+set_level() {
+    # Was: lvlSet(). lvl TARGET GUARD
+    local lvl=$1 expected=$2 apply_guard=$3 message='' result=''
+    local -a rate_args=()
+
+    [[ $lvl =~ ^[0-4]$ ]] || die "Rating must be an integer from 0 to 4"
+    [[ -n $expected ]] || die "No target song to rate"
+    require_guard "$apply_guard" || return 1
+
+    [[ -x $rate_bin ]] || die "Cannot execute fange-rate: $rate_bin (set FANGE_RATE_BIN)"
+    rate_args=("$expected" "$lvl")
+    [[ -n $playlist_dir ]] && rate_args+=("$playlist_dir")
+
+    if ! result=$("$rate_bin" "${rate_args[@]}" 2>&1); then
+        printf '%s\n' "$result" >&2
+        notify_user "FANGE: Evaluation incomplete" "$result" critical
+        return 1
+    fi
+
+    message="Sorted as lvl $lvl : $expected"
+
+    mkdir -p -- "$(dirname -- "$last_log")"
+    if ! printf '%s\n' "$expected" > "$last_log" ||
+       ! log_action "$message"; then
+        notify_user "FANGE: Rating saved, but logging failed" "$expected" critical
+        return 1
+    fi
+
+    bump_sorted_count
+
+    # The rating is attached to the pinned target regardless of
+    # what is playing now. Removal from the queue is by filename;
+    # advancing only happens if the target is still current.
+    if playback_unchanged "$expected"; then
+        notify_user "$message"
+    else
+        notify_user "Level $lvl saved — playback changed" \
+            "Sorted song removed from queue; current song left alone: $expected"
+    fi
+    remove_from_evaluation "$expected"
+}
+
+delete_current() {
+    # Was: deleting(). TARGET GUARD
+    local expected=$1 apply_guard=$2
+    require_guard "$apply_guard" || return 1
+    command -v gio >/dev/null 2>&1 || die "gio not found (needed to trash the song)"
+
+    # Trash before advancing: if trashing fails, playback stays put.
+    gio trash -- "$expected" || die "Failed to trash: $expected"
+    log_action "DELETED : $expected"
+    notify_user "DELETED : $expected"
+    bump_sorted_count
+    remove_from_evaluation "$expected"
+}
+
+keep_current() {
+    # Was: keep() (defined but unreachable in the legacy script).
+    # Remove from the evaluation queue without rating it.
+    local expected=$1 apply_guard=$2
+    require_guard "$apply_guard" || return 1
+    log_action "REMOVED : $expected"
+    notify_user "REMOVED : $expected"
+    bump_sorted_count
+    remove_from_evaluation "$expected"
+}
+
+favorite_current() {
+    # Was: favorite(). Old workflow kept for later repurposing.
+    # TARGET GUARD
+    local expected=$1 apply_guard=$2
+    require_guard "$apply_guard" || return 1
+    add_to_favorites "$expected"
+    log_action "FAVORITED : $expected"
+    notify_user "FAVORITED : $expected"
+    bump_sorted_count
+    remove_from_evaluation "$expected"
+}
+
+favorite_conservative() {
+    # Was: favoriteConservative() (also unreachable in legacy).
+    # Favourite without removing/advancing: seek to the end instead.
+    # TARGET GUARD
+    local expected=$1 apply_guard=$2 total='' seek=''
+    require_guard "$apply_guard" || return 1
+    add_to_favorites "$expected"
+    log_action "FAVORITED : $expected"
+    notify_user "FAVORITED : $expected"
+    bump_sorted_count
+
+    total=$("$ql_bin" --print-playing '<~#length>' 2>/dev/null || true)
+    total=${total//[[:space:]]/}
+    if [[ $total =~ ^[0-9]+$ ]] && (( total > 0 )); then
+        printf -v seek '%d:%02d' $(( total / 60 )) $(( total % 60 ))
+        ql --seek="$seek" >/dev/null 2>&1 || true
+    fi
+}
+
+restore_last() {
+    # Was: the "RESTORE LAST" dialog branch -- mistake correction:
+    # put the last sorted song back into the evaluation queue and
+    # play it, so it can be re-heard and re-sorted. Deliberately
+    # NOT --play-file, which would replace the current playlist
+    # with a one-song playlist instead of restoring membership.
+    local last=''
+    [[ -r $last_log ]] || die "No last sorted song recorded: $last_log"
+    IFS= read -r last < "$last_log" || true
+    last=${last%$'\r'}
+    [[ -n $last && -f $last ]] || die "Last sorted song no longer exists: $last"
+    ql --enqueue="$last"
+    ql --next
+    ql --play
+    write_current >/dev/null 2>&1 || true
+}
+
+replay_current() {
+    # Was: the "RÉÉCOUTER" dialog branch.
+    ql --seek=0:00
+    ql --play
+}
+
+# ------------------------------------------------------------
+# Dialog (song-end) mode
+# ------------------------------------------------------------
+
+acquire_dialog_lock() {
+    # Only one sorting dialog at a time. Latest launch wins (as in
+    # the legacy script): if another dialog holds the lock, kill
+    # its Zenity window and wait briefly for it to release.
+    [[ -n $dialog_lock_file ]] || return 0
+    mkdir -p -- "$(dirname -- "$dialog_lock_file")"
+    exec 9>>"$dialog_lock_file"
+    if flock -n 9; then
+        return 0
+    fi
+    if command -v pkill >/dev/null 2>&1; then
+        pkill -9 -f 'zenity.*Niveau' >/dev/null 2>&1 || true
+    fi
+    local attempt=''
+    for attempt in {1..20}; do
+        flock -n 9 && return 0
+        sleep 0.1
+    done
+    die "Another fange-quodlibet dialog is already running"
+}
+
+prompt_dialog() {
+    # Was: the no-argument Zenity branch. The legacy
+    # --playlist-reverse is not reproduced: instead the target is
+    # pinned here, shown in the dialog, and every action applies
+    # to that pinned file -- so whether Quod Libet loops the song
+    # (repeat) or auto-advances while the dialog is open cannot
+    # redirect the rating. No minimum-played guard in this mode:
+    # the song has ended, i.e. it has been heard in full.
+    # Optional argument: target file (song-ended plugins should
+    # pass the song that just ended).
+    local target=${1:-}
+    local now='' title='' fortune_text='' dialog_text='' selection=''
+    command -v zenity >/dev/null 2>&1 || die "zenity not found (needed for the rating dialog)"
+
+    acquire_dialog_lock
+
+    if command -v pkill >/dev/null 2>&1; then
+        pkill -9 -f 'zenity.*Niveau' >/dev/null 2>&1 || true
+        sleep 0.1
+    fi
+
+    if [[ -z $target ]]; then
+        target=$(current_filename) || die "No song is currently playing in Quod Libet"
+    fi
+
+    now=$(current_filename 2>/dev/null || true)
+    if [[ $now == "$target" ]]; then
+        title=$(current_title 2>/dev/null || true)
+    fi
+    [[ -n $title ]] || title=${target##*/}
+
+    fortune_text=''
+    if command -v fortune >/dev/null 2>&1; then
+        fortune_text=$(fortune -s 2>/dev/null || true)
+    fi
+    dialog_text="Target file: $target"$'\n\n'"$title"
+    [[ -n $fortune_text ]] && dialog_text+=$'\n\n'"$fortune_text"
+
+    # Intentional word-splitting of $zenity_tall.
+    # shellcheck disable=SC2086
+    selection=$(
+        zenity --list "0" "1" "2" "3" "4" "DELETE" "RESTORE LAST" "RÉÉCOUTER" \
+            --column="" \
+            --text="$dialog_text" \
+            --title="Niveau de cette piste" \
+            $zenity_tall
+    ) || return 0
+
+    case $selection in
+        0|1|2|3|4) set_level "$selection" "$target" 0 ;;
+        DELETE) delete_current "$target" 0 ;;
+        "RESTORE LAST") restore_last ;;
+        "RÉÉCOUTER") replay_current ;;
+        *) return 0 ;;
+    esac
+}
+
+# ------------------------------------------------------------
+# Entry point
+# ------------------------------------------------------------
+
+snapshot_current() {
+    local target=''
+    target=$(current_filename) || die "No song is currently playing in Quod Libet"
+    printf '%s' "$target"
+}
+
+main() {
+    local target=''
+
+    if (( $# == 0 )); then
+        prompt_dialog ""
+        return $?
+    fi
+
+    case $1 in
+        --dialog)
+            shift
+            if (( $# == 0 )); then
+                prompt_dialog ""
+            elif (( $# == 2 )) && [[ $1 == --target ]]; then
+                [[ -f $2 ]] || die "Target file does not exist: $2"
+                prompt_dialog "$2"
+            else
+                usage >&2
+                return 2
+            fi
+            return $?
+            ;;
+        --target)
+            (( $# == 2 )) || { usage >&2; return 2; }
+            [[ -f $2 ]] || die "Target file does not exist: $2"
+            prompt_dialog "$2"
+            return $?
+            ;;
+    esac
+
+    (( $# == 1 )) || { usage >&2; return 2; }
+
+    case $1 in
+        -0|-1|-2|-3|-4)
+            target=$(snapshot_current)
+            set_level "${1#-}" "$target" 1
+            ;;
+        -F|--favorite)
+            target=$(snapshot_current)
+            favorite_current "$target" 1
+            ;;
+        --favorite-conservative)
+            target=$(snapshot_current)
+            favorite_conservative "$target" 1
+            ;;
+        -D|--delete)
+            target=$(snapshot_current)
+            delete_current "$target" 1
+            ;;
+        -K|--keep)
+            target=$(snapshot_current)
+            keep_current "$target" 1
+            ;;
+        -C|--current) write_current ;;
+        --restore-last) restore_last ;;
+        --replay) replay_current ;;
+        -h|--help) usage ;;
+        *) usage >&2; return 2 ;;
+    esac
+}
+
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+    main "$@"
+fi

@@ -1,11 +1,4 @@
-#!/usr/bin/env bash
-
-set -euo pipefail
-
-script=$(realpath -e -- "${BASH_SOURCE[0]}")
-
-exec python3 -B -X utf8 - "$script" "$@" <<'PYTHON'
-
+#!/usr/bin/env python3
 import argparse
 import fcntl
 import os
@@ -19,11 +12,11 @@ from contextlib import nullcontext
 from multiprocessing import get_context
 from pathlib import Path
 
-script = Path(sys.argv.pop(1))
+script = Path(__file__).resolve()
 
-sys.path.insert(0, str(script.parent))
+sys.path.insert(0, str(script.parent.parent / "lib"))
 
-from mylib_tagio import EXTENSIONS, Tags
+from fange_tagio import EXTENSIONS, Tags
 
 
 # ============================================================
@@ -35,8 +28,8 @@ INVENTORY_ONLY = {
 }
 
 parser = argparse.ArgumentParser(
-    prog="mylib-sanitize",
-    description="Remove MYLIB metadata from disposable music copies.",
+    prog="fange-sanitize",
+    description="Remove FANGE metadata from disposable music copies.",
     allow_abbrev=False
 )
 
@@ -127,7 +120,7 @@ for directory, directories, filenames in os.walk(
     directory = Path(directory)
 
     # Do not descend into symbolic links, mounted filesystems
-    # or abandoned MYLIB temporary directories.
+    # or abandoned FANGE temporary directories.
 
     for name in directories[:]:
 
@@ -136,7 +129,7 @@ for directory, directories, filenames in os.walk(
         if (
             path.is_symlink()
             or os.path.ismount(path)
-            or name.startswith(".mylib-")
+            or name.startswith(".fange-")
         ):
             directories.remove(name)
             problem(path, "Excluded directory")
@@ -150,7 +143,7 @@ for directory, directories, filenames in os.walk(
             problem(path, "Symbolic link")
             continue
 
-        if name.startswith(".mylib-tag."):
+        if name.startswith(".fange-tag."):
             problem(path, "Possible abandoned metadata transaction")
             continue
 
@@ -184,7 +177,7 @@ def metadata_keys(reader):
 
     keys = set(tags.keys())
 
-    marker = (reader.prefix + "MYLIB_").casefold()
+    marker = (reader.prefix + "FANGE_").casefold()
 
     personal = {
         key for key in keys
@@ -387,7 +380,7 @@ print(flush=True)
 if args.apply:
 
     temporary_directory = tempfile.TemporaryDirectory(
-        prefix=".mylib-sanitize-",
+        prefix=".fange-sanitize-",
         dir=root
     )
 
@@ -469,4 +462,3 @@ if stats["problems"]:
 
 sys.exit(1 if stats["problems"] else 0)
 
-PYTHON

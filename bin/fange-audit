@@ -1,11 +1,4 @@
-#!/usr/bin/env bash
-
-set -euo pipefail
-
-script=$(realpath -e -- "${BASH_SOURCE[0]}")
-
-exec python3 -B -X utf8 - "${script%/*}" "$@" <<'PYTHON'
-
+#!/usr/bin/env python3
 import argparse
 import os
 import stat
@@ -15,9 +8,10 @@ from collections import Counter, defaultdict
 from multiprocessing import get_context
 from pathlib import Path
 
-sys.path.insert(0, sys.argv.pop(1))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
 
-from mylib_tagio import EXTENSIONS, Tags, validate
+from fange_tagio import EXTENSIONS, Tags, validate
+from fange_config import get_config
 
 
 # ============================================================
@@ -36,15 +30,15 @@ VOICE_DECISIONS = {
 }
 
 parser = argparse.ArgumentParser(
-    prog="mylib-audit",
-    description="Read-only inspection of embedded MYLIB metadata."
+    prog="fange-audit",
+    description="Read-only inspection of embedded FANGE metadata."
 )
 
 parser.add_argument(
     "directory",
     nargs="?",
     type=Path,
-    default=Path.home() / "Musique/Level_0"
+    default=Path(get_config("FANGE_MUSIC_DIR")).expanduser() if get_config("FANGE_MUSIC_DIR") else None
 )
 
 parser.add_argument(
@@ -132,7 +126,7 @@ def inspect(path):
             and native.version[:2] not in ((2, 3), (2, 4))
         )
 
-        marker = (prefix + "MYLIB_").upper()
+        marker = (prefix + "FANGE_").upper()
 
         keys = {
             key[len(prefix):].upper()
@@ -145,7 +139,7 @@ def inspect(path):
 
         for key in keys:
 
-            short = key[len("MYLIB_"):]
+            short = key[len("FANGE_"):]
 
             try:
 
@@ -154,7 +148,7 @@ def inspect(path):
                 if value is None or not value.strip():
                     raise ValueError("Empty personal metadata field")
 
-                # Reuse the exact validation rules of mylib-tag.
+                # Reuse the exact validation rules of fange-tag.
                 validate(key, value)
 
                 if short == "VOCAL_AUTO_CLASS":
@@ -332,7 +326,7 @@ for directory, _, filenames in os.walk(
 
     for filename in filenames:
 
-        if filename.startswith(".mylib-tag."):
+        if filename.startswith(".fange-tag."):
             continue
 
         extension = Path(filename).suffix.lower()
@@ -349,7 +343,7 @@ for directory, _, filenames in os.walk(
             continue
 
         # Ignore symbolic links and special files, consistently
-        # with mylib-rebuild's regular-file inventory.
+        # with fange-rebuild's regular-file inventory.
 
         if not stat.S_ISREG(info.st_mode):
             continue
@@ -399,7 +393,7 @@ def register(result):
     for key, error in errors.items():
 
         invalid[key] += 1
-        issue("INVALID FIELD", path, f"MYLIB_{key}: {error}")
+        issue("INVALID FIELD", path, f"FANGE_{key}: {error}")
 
     # --------------------------------------------------------
     # Permanent identity
@@ -418,7 +412,7 @@ def register(result):
     #
     # Invalid ratings are not the same thing as missing ones.
     # They are excluded from query-eligible statistics, just
-    # as they are in mylib-rebuild.
+    # as they are in fange-rebuild.
     # --------------------------------------------------------
 
     level = tags.get("LEVEL", "unrated")
@@ -429,7 +423,7 @@ def register(result):
     levels[level] += 1
 
     # An unsorted track may legitimately retain an old date
-    # following a mylib-unsort operation.
+    # following a fange-unsort operation.
 
     if level == "unrated":
 
@@ -612,7 +606,7 @@ section("PERSONAL METADATA VALIDITY")
 metric("Invalid personal metadata fields", sum(invalid.values()))
 
 for key, count in invalid.most_common():
-    metric(f"  MYLIB_{key}", count)
+    metric(f"  FANGE_{key}", count)
 
 
 # ============================================================
@@ -795,4 +789,3 @@ print()
 
 sys.exit(1 if findings else 0)
 
-PYTHON

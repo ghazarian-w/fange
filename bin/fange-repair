@@ -1,7 +1,4 @@
-#!/usr/bin/env bash
-
-exec python3 -X utf8 - "$@" <<'PYTHON'
-
+#!/usr/bin/env python3
 import argparse
 import csv
 import fcntl
@@ -24,28 +21,35 @@ from mutagen.id3 import ID3, ID3NoHeaderError
 from mutagen.flac import FLAC
 
 
+SCRIPT_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(SCRIPT_DIR.parent / "lib"))
+
+from fange_config import get_config, get_config_list
+
+
 # ============================================================
 # Configuration
 # ============================================================
 
-HOME = Path.home()
+_default_library = get_config("FANGE_MUSIC_DIR")
+_default_backups = get_config("FANGE_BACKUP_DIR")
 
-LIBRARY = (HOME / "Musique/Level_0").resolve()
-BACKUPS = (HOME / "TMPBACK").resolve()
+LIBRARY = Path(_default_library).expanduser().resolve() if _default_library else None
+BACKUPS = (
+    Path(_default_backups).expanduser().resolve()
+    if _default_backups
+    else (Path.home() / ".local/share/fange/backups").resolve()
+)
 
 CONVERT = {".wav", ".m4a", ".ogg", ".oga"}
 
-REMOTE_ROOTS = (
-    "/home/storage/WARES/Level_0/",
-    "/home/storage/WARES/NewMusic/Group XIV/"
+REMOTE_ROOTS = get_config_list("FANGE_OLD_ROOTS")
+
+CSV_FILES = tuple(
+    Path(p).expanduser() for p in get_config_list("FANGE_CSV_FILES")
 )
 
-CSV_FILES = (
-    HOME / "results.csv",
-    HOME / "review_vggish.csv"
-)
-
-ENRICH = HOME / "bin/mylib-enrich"
+ENRICH = SCRIPT_DIR / "fange-enrich"
 
 stats = Counter()
 translations = {}
@@ -55,13 +59,14 @@ translations = {}
 # Arguments
 # ============================================================
 
-parser = argparse.ArgumentParser(prog="mylib-repair")
+parser = argparse.ArgumentParser(prog="fange-repair")
 
 parser.add_argument(
     "directory",
     nargs="?",
     type=Path,
-    default=LIBRARY
+    default=LIBRARY,
+    help="Music library directory (or set FANGE_MUSIC_DIR)"
 )
 
 parser.add_argument(
@@ -117,7 +122,7 @@ if args.apply:
     timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
 
     archive = Path(tempfile.mkdtemp(
-        prefix=f"mylib-repair-{timestamp}-",
+        prefix=f"fange-repair-{timestamp}-",
         dir=BACKUPS
     ))
 
@@ -248,7 +253,7 @@ def entries(directory, names):
 
         path = directory / name
 
-        if path.is_symlink() or name.startswith(".mylib-"):
+        if path.is_symlink() or name.startswith(".fange-"):
             continue
 
         try:
@@ -379,7 +384,7 @@ def personal_tags(tags):
 
         key = original.rsplit(":", 1)[-1].upper()
 
-        if not key.startswith("MYLIB_"):
+        if not key.startswith("FANGE_"):
             continue
 
         if hasattr(values, "text"):
@@ -599,7 +604,7 @@ def repair(source):
     personal = personal_tags(tags)
 
     with tempfile.TemporaryDirectory(
-        prefix=".mylib-repair-",
+        prefix=".fange-repair-",
         dir=source.parent
     ) as directory:
 
@@ -793,4 +798,3 @@ else:
 
 sys.exit(1 if stats["errors"] else 0)
 
-PYTHON

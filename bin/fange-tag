@@ -5,9 +5,9 @@ set -euo pipefail
 usage() {
     printf '%s\n' \
         'Usage:' \
-        '  mylib-tag get FILE KEY' \
-        '  mylib-tag unset FILE KEY' \
-        '  mylib-tag set FILE [--ensure-id] KEY VALUE [KEY VALUE ...]' >&2
+        '  fange-tag get FILE KEY' \
+        '  fange-tag unset FILE KEY' \
+        '  fange-tag set FILE [--ensure-id] KEY VALUE [KEY VALUE ...]' >&2
 
     exit 2
 }
@@ -43,7 +43,7 @@ case "$operation" in
 esac
 
 script=$(realpath -e -- "${BASH_SOURCE[0]}")
-library=${script%/*}
+library=${script%/*}/../lib
 
 exec python3 -X utf8 - \
     "$library" "$operation" "$file" "$ensure_id" "$@" <<'PYTHON'
@@ -55,7 +55,7 @@ _, library, operation, filename, ensure_id, *args = sys.argv
 
 sys.path.insert(0, library)
 
-from mylib_tagio import Tags, update
+from fange_tagio import Tags, update
 
 
 def request(get):
@@ -70,12 +70,12 @@ def request(get):
 
     if ensure_id == "1":
 
-        if "MYLIB_ID" in changes:
-            raise ValueError("Cannot combine --ensure-id with MYLIB_ID")
+        if "FANGE_ID" in changes:
+            raise ValueError("Cannot combine --ensure-id with FANGE_ID")
 
-        existing = get("MYLIB_ID")
+        existing = get("FANGE_ID")
 
-        changes["MYLIB_ID"] = (
+        changes["FANGE_ID"] = (
             str(uuid.uuid4()) if existing is None else existing
         )
 
@@ -98,7 +98,7 @@ try:
 
 except Exception as error:
 
-    print(f"mylib-tag: {filename}: {error}", file=sys.stderr)
+    print(f"fange-tag: {filename}: {error}", file=sys.stderr)
     sys.exit(2)
 
 PYTHON

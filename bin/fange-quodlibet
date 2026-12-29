@@ -64,7 +64,8 @@ Quod Libet front-end for Fange ratings.
 
 Dialog mode (song-end hook / manual, NO minimum-played guard,
 target pinned at launch and shown, only one dialog at a time):
-  (no argument)            Zenity dialog: 0-4, DELETE, RESTORE LAST, RÉÉCOUTER
+  (no argument)            GTK dialog (fange-dialog): Niveau 0-4, Voix,
+                           Énergie, Supprimer, Restaurer dernier, Réécouter
   --dialog [--target FILE] Same dialog, optionally pinning FILE as the
                            target (e.g. the song that just ended,
                            passed by a Quod Libet song-ended plugin)
@@ -104,7 +105,8 @@ Configuration (config file or environment):
   FANGE_QUODLIBET_BIN      Quod Libet executable (default: quodlibet)
   FANGE_RATE_BIN           fange-rate executable (default: sibling of this script)
   FANGE_NOTIFICATION_MS    notify-send timeout (default: 9000)
-  FANGE_ZENITY_TALL        Zenity sizing flags (default: --height 5000)
+  FANGE_DIALOG_BIN         GTK dialog executable (default: sibling fange-dialog)
+  FANGE_TAG_BIN            fange-tag executable (default: sibling of this script)
 EOF
 }
 
@@ -115,6 +117,8 @@ script_dir=${script_path%/*}
 
 ql_bin="${FANGE_QUODLIBET_BIN:-quodlibet}"
 rate_bin="${FANGE_RATE_BIN:-$script_dir/fange-rate}"
+tag_bin="${FANGE_TAG_BIN:-$script_dir/fange-tag}"
+dialog_bin="${FANGE_DIALOG_BIN:-$script_dir/fange-dialog}"
 playlist_dir="${FANGE_PLAYLIST_DIR:-${RFo:-}}"
 state_dir="${FANGE_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/fange}"
 log_file="${FANGE_LOG_FILE:-$state_dir/quodlibet.log}"
@@ -129,8 +133,6 @@ current_file="${FANGE_CURRENT_FILE:-$state_dir/Currentlyplaying.txt}"
 dialog_lock_file="${FANGE_DIALOG_LOCK_FILE:-$state_dir/quodlibet-dialog.lock}"
 min_play_seconds="${FANGE_MIN_PLAY_SECONDS:-5}"
 notif_duration="${FANGE_NOTIFICATION_MS:-9000}"
-# Intentionally word-split when used (may hold several flags).
-zenity_tall="${FANGE_ZENITY_TALL:---height 5000}"
 
 if [[ -n ${FANGE_FAVORITES_PLAYLIST:-} ]]; then
     favorites_playlist=$FANGE_FAVORITES_PLAYLIST
@@ -347,6 +349,23 @@ add_to_favorites() {
 # caller) and a GUARD flag (1 = hotkey mode, 0 = dialog mode).
 # ------------------------------------------------------------
 
+apply_extra_tags() {
+    # Dialog Voix/Energie groups: vocal "true"/"false" -> FANGE_VOCAL_BOOL
+    # (the definitive field fange-audit/fange-enrich already use),
+    # energy low/medium/high -> FANGE_ENERGY. Empty = untouched.
+    local expected=$1 vocal=$2 energy=$3 result=''
+    local -a pairs=()
+    [[ -n $vocal ]] && pairs+=(FANGE_VOCAL_BOOL "$vocal")
+    [[ -n $energy ]] && pairs+=(FANGE_ENERGY "$energy")
+    (( ${#pairs[@]} > 0 )) || return 0
+    [[ -x $tag_bin ]] || die "Cannot execute fange-tag: $tag_bin (set FANGE_TAG_BIN)"
+    if ! result=$("$tag_bin" set "$expected" "${pairs[@]}" 2>&1); then
+        printf '%s\n' "$result" >&2
+        notify_user "FANGE: Evaluation incomplete" "$result" critical
+        return 1
+    fi
+}
+
 set_level() {
     # Was: lvlSet(). lvl TARGET GUARD
     local lvl=$1 expected=$2 apply_guard=$3 message='' result=''
@@ -463,9 +482,38 @@ restore_last() {
 }
 
 replay_current() {
-    # Was: the "RÉÉCOUTER" dialog branch.
+    # Hotkey --replay: restart whatever is currently playing.
     ql --seek=0:00
     ql --play
+}
+
+replay_song() {
+    # Dialog "Réécouter": replay the PINNED target song, which is
+    # not necessarily the song playing now. At song end Quod Libet
+    # usually auto-advances (it does not loop back), so seeking the
+    # current song to 0 would replay the NEXT song instead.
+    local expected=$1 queue_dump=''
+    if playback_unchanged "$expected"; then
+        ql --seek=0:00
+        ql --play
+    else
+        queue_dump=$("$ql_bin" --print-queue 2>/dev/null || true)
+        if [[ -z $queue_dump ]]; then
+            # Queue is empty: enqueueing + next replays the target
+            # without disturbing the current playlist.
+            ql --enqueue="$expected"
+            ql --next
+        else
+            # Queue has more songs queued: --play-file jumps
+            # straight to the target. Note: if the target is not
+            # in the current playlist, Quod Libet plays it as a
+            # one-song playlist; the queue itself is left alone.
+            ql --play-file="$expected"
+        fi
+        ql --seek=0:00
+        ql --play
+    fi
+    write_current >/dev/null 2>&1 || true
 }
 
 # ------------------------------------------------------------
@@ -475,7 +523,7 @@ replay_current() {
 acquire_dialog_lock() {
     # Only one sorting dialog at a time. Latest launch wins (as in
     # the legacy script): if another dialog holds the lock, kill
-    # its Zenity window and wait briefly for it to release.
+    # its dialog window and wait briefly for it to release.
     [[ -n $dialog_lock_file ]] || return 0
     mkdir -p -- "$(dirname -- "$dialog_lock_file")"
     exec 9>>"$dialog_lock_file"
@@ -483,7 +531,7 @@ acquire_dialog_lock() {
         return 0
     fi
     if command -v pkill >/dev/null 2>&1; then
-        pkill -9 -f 'zenity.*Niveau' >/dev/null 2>&1 || true
+        pkill -9 -f 'fange-dialog' >/dev/null 2>&1 || true
     fi
     local attempt=''
     for attempt in {1..20}; do
@@ -494,23 +542,37 @@ acquire_dialog_lock() {
 }
 
 prompt_dialog() {
-    # Was: the no-argument Zenity branch. The legacy
-    # --playlist-reverse is not reproduced: instead the target is
-    # pinned here, shown in the dialog, and every action applies
-    # to that pinned file -- so whether Quod Libet loops the song
-    # (repeat) or auto-advances while the dialog is open cannot
-    # redirect the rating. No minimum-played guard in this mode:
-    # the song has ended, i.e. it has been heard in full.
+    # Was: the no-argument Zenity branch, now driven by the GTK
+    # fange-dialog program (Niveau/Voix/Energie radio groups, see
+    # bin/fange-dialog). The legacy --playlist-reverse is not
+    # reproduced: instead the target is pinned here, shown in the
+    # dialog, and every action applies to that pinned file -- so
+    # whether Quod Libet loops the song (repeat), auto-advances,
+    # or Reecouter must replay the ended song, the action cannot
+    # be redirected to the next song. No minimum-played guard in
+    # this mode: the song has ended, i.e. it has been heard in full.
     # Optional argument: target file (song-ended plugins should
     # pass the song that just ended).
+    #
+    # Dialog output (one line):
+    #   save:<level>|<vocal>|<energy>   (empty field = untouched)
+    #   delete | restore | replay
+    # Save semantics: a non-empty level sorts the song exactly like
+    # the legacy dialog (fange-rate, queue removal, counter/credit;
+    # Voix/Energie are written first via fange-tag). A save with an
+    # empty level but Voix/Energie set is metadata-only: the tags
+    # are updated, but the song stays in the queue and gets no
+    # counter credit. A save with everything empty is a no-op.
     local target=${1:-}
-    local now='' title='' fortune_text='' dialog_text='' selection=''
-    command -v zenity >/dev/null 2>&1 || die "zenity not found (needed for the rating dialog)"
+    local now='' title='' selection=''
+    local level='' vocal='' energy=''
+    [[ -x $dialog_bin ]] ||
+        die "GTK dialog not found: $dialog_bin (set FANGE_DIALOG_BIN; needs python3-gi gir1.2-gtk-3.0)"
 
     acquire_dialog_lock
 
     if command -v pkill >/dev/null 2>&1; then
-        pkill -9 -f 'zenity.*Niveau' >/dev/null 2>&1 || true
+        pkill -9 -f 'fange-dialog' >/dev/null 2>&1 || true
         sleep 0.1
     fi
 
@@ -524,28 +586,34 @@ prompt_dialog() {
     fi
     [[ -n $title ]] || title=${target##*/}
 
-    fortune_text=''
-    if command -v fortune >/dev/null 2>&1; then
-        fortune_text=$(fortune -s 2>/dev/null || true)
-    fi
-    dialog_text="Target file: $target"$'\n\n'"$title"
-    [[ -n $fortune_text ]] && dialog_text+=$'\n\n'"$fortune_text"
-
-    # Intentional word-splitting of $zenity_tall.
-    # shellcheck disable=SC2086
-    selection=$(
-        zenity --list "0" "1" "2" "3" "4" "DELETE" "RESTORE LAST" "RÉÉCOUTER" \
-            --column="" \
-            --text="$dialog_text" \
-            --title="Niveau de cette piste" \
-            $zenity_tall
-    ) || return 0
+    selection=$("$dialog_bin" --target "$target" --title "$title") || return 0
 
     case $selection in
-        0|1|2|3|4) set_level "$selection" "$target" 0 ;;
-        DELETE) delete_current "$target" 0 ;;
-        "RESTORE LAST") restore_last ;;
-        "RÉÉCOUTER") replay_current ;;
+        save:*)
+            IFS='|' read -r level vocal energy <<< "${selection#save:}"
+            [[ -z $level || $level =~ ^[0-4]$ ]] || die "Invalid level from dialog: $level"
+            [[ -z $vocal || $vocal == true || $vocal == false ]] ||
+                die "Invalid vocal value from dialog: $vocal"
+            [[ -z $energy || $energy == low || $energy == medium || $energy == high ]] ||
+                die "Invalid energy value from dialog: $energy"
+
+            if [[ -z $level && -z $vocal && -z $energy ]]; then
+                return 0
+            fi
+
+            apply_extra_tags "$target" "$vocal" "$energy" || return 1
+
+            if [[ -z $level ]]; then
+                log_action "METADATA : $target vocal=$vocal energy=$energy"
+                notify_user "METADATA : $target"
+                return 0
+            fi
+
+            set_level "$level" "$target" 0
+            ;;
+        delete) delete_current "$target" 0 ;;
+        restore) restore_last ;;
+        replay) replay_song "$target" ;;
         *) return 0 ;;
     esac
 }

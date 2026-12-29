@@ -23,6 +23,7 @@
 - Bash 4+
 - Python 3.9+
 - [`mutagen`](https://mutagen.readthedocs.io/) (`python3 -m pip install -r requirements.txt`)
+- Python GTK 3 bindings (`python3-gi`, `gir1.2-gtk-3.0` on Debian/Ubuntu) — only for the `fange-quodlibet` dialog mode
 
 ## Installation
 
@@ -59,6 +60,7 @@ Ensure `~/.local/bin` (or your chosen `$PREFIX/bin`) is on your `PATH`.
 | `fange-repair` | Repair and reconcile library metadata issues |
 | `fange-sanitize` | Strip `FANGE_*` metadata from disposable copies of music files |
 | `fange-quodlibet` | Quod Libet front-end: rate/favourite/delete the playing song and advance (replaces the legacy Audacious script) |
+| `fange-dialog` | GTK rating dialog used by `fange-quodlibet` dialog mode (Niveau/Voix/Énergie radio groups; usually not run directly) |
 
 Run any command with `--help` for detailed usage.
 
@@ -76,11 +78,35 @@ Environment variables take precedence over the config file. Key variables:
 - `legacy/Audacious.sh` — the original Audacious hotkey/dialog script,
   archived verbatim (only `mylib-rate` → `fange-rate` and the `MYLIB:`
   notification prefix were renamed). Kept for reference; not installed.
-- `fange-quodlibet` — the from-scratch Quod Libet equivalent:
-  `fange-quodlibet` opens the Zenity rating dialog, `-0`…`-4` rates via
-  `fange-rate` and advances, `-F` favourites (M3U), `-D` trashes,
-  `-C` records the current song. Quod Libet has no numbered playlists
-  or delete-by-position, so advancing is `--unqueue` + `--next`.
+- `fange-quodlibet` — the from-scratch Quod Libet equivalent, with the
+  two original sorting workflows:
+  - *Dialog (song-end) mode* (`fange-quodlibet`, or `--dialog [--target FILE]`
+    for a song-ended plugin/hook): the GTK `fange-dialog` window with the
+    target file pinned and shown, only one dialog at a time, and **no**
+    minimum-played guard — the song has just ended, so it has been heard
+    in full. It has independent radio groups — *Niveau* (`—`, `0`–`4`),
+    *Voix* (`—`, Oui, Non), *Énergie* (`—`, Basse, Moyenne, Haute) —
+    with single-key shortcuts (`0`–`4`, `o`/`n`, `b`/`m`/`h`, Enter to
+    save, Esc to ignore) that move the visible radio buttons, plus
+    Supprimer / Restaurer dernier / Réécouter buttons. `—` means
+    "leave that metadata untouched". Saving with a level sorts the
+    song (Voix/Énergie are written via `fange-tag` to
+    `FANGE_VOCAL_BOOL`/`FANGE_ENERGY` first); saving with only
+    Voix/Énergie updates just those tags and leaves the song queued.
+    *Réécouter* replays the pinned target song, even if Quod Libet
+    has already advanced to the next one.
+  - *Hotkey mode* (`-0`…`-4`, `-F`, `-D`, `-K`, `-C`): applies at any
+    moment to the currently playing song, so the guard **does**
+    apply — actions are ignored until a song has played
+    `FANGE_MIN_PLAY_SECONDS` (default 5), so a shortcut pressed just
+    after the track changed cannot rate the next song by accident.
+  Sorted songs are unqueued (`--unqueue`), so they cannot come up
+  again in the sorting session; level playlists are regenerated
+  from tags with `fange-rebuild`. `--restore-last` enqueues the
+  last sorted song again so it can be re-heard and re-sorted. Every
+  sorted song bumps the counter and credits sorting time
+  (`FANGE_SORTED_CREDIT_SECONDS` → `FANGE_SORTED_TIME_FILE`, the
+  file the leisure-time counter reads).
 
 ## Metadata Tags
 
@@ -90,6 +116,8 @@ Fange stores personal metadata in standard custom tags prefixed with `FANGE_`:
 - `FANGE_LEVEL` — integer rating from `0` to `4`
 - `FANGE_EVALUATED_DATE` — ISO date (`YYYY-MM-DD`) when the track was last rated
 - `FANGE_VOCAL_*` — optional vocal classification metadata used by `fange-enrich`
+- `FANGE_VOCAL_BOOL` — definitive voice decision (`true`/`false`), set from the dialog's *Voix* group
+- `FANGE_ENERGY` — energy classification (`low`/`medium`/`high`), set from the dialog's *Énergie* group
 
 > If you have existing files tagged with the old `MYLIB_*` prefix, `fange-migrate` can be used as the starting point for migrating ratings into `FANGE_*`.
 

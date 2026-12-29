@@ -1,0 +1,259 @@
+#!/usr/bin/env python3
+"""Fange GTK rating dialog.
+
+Standalone prompt used by fange-quodlibet dialog (song-end) mode.
+Multiple independent radio groups (Niveau / Voix / Energie) with
+single-character keyboard shortcuts that also move the visible
+radio buttons, mouse support, and buttons for the legacy special
+actions (delete / restore-last / replay).
+
+Output contract (stdout, exactly one line on success):
+    save:<level>|<vocal>|<energy>   e.g. save:3|true|low
+                                    empty field = leave untouched
+    delete                         trash the target song
+    restore                        re-enqueue the last sorted song
+    replay                         replay the target song
+Cancel (Esc / Ingorer / closing the window) prints nothing and
+exits 1. Errors print to stderr and exit 2.
+
+Machine values:
+    level   "" or 0..4                -> FANGE_LEVEL
+    vocal   "" or true/false          -> FANGE_VOCAL_BOOL
+    energy  "" or low/medium/high     -> FANGE_ENERGY
+"""
+
+import argparse
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+# (key, label) choices per group; "" is the "leave untouched" choice.
+GROUPS = [
+    ("Niveau", [("", "—"), ("0", "0"), ("1", "1"), ("2", "2"),
+                ("3", "3"), ("4", "4")]),
+    ("Voix", [("", "—"), ("o", "Oui"), ("n", "Non")]),
+    ("Énergie", [("", "—"), ("b", "Basse"), ("m", "Moyenne"),
+                 ("h", "Haute")]),
+]
+
+VOCAL_BY_KEY = {"o": "true", "n": "false"}
+ENERGY_BY_KEY = {"b": "low", "m": "medium", "h": "high"}
+ENERGY_KEY_BY_VALUE = {
+    "low": "b", "basse": "b",
+    "medium": "m", "moyenne": "m",
+    "high": "h", "haute": "h",
+}
+
+RESPONSE_DELETE = 1001
+RESPONSE_RESTORE = 1002
+RESPONSE_REPLAY = 1003
+
+
+def normalize_energy(value):
+    """Map a stored FANGE_ENERGY value to low/medium/high (or '')."""
+    if not value:
+        return ""
+    return {
+        "low": "low", "basse": "low",
+        "medium": "medium", "moyenne": "medium",
+        "high": "high", "haute": "high",
+    }.get(value.strip().lower(), "")
+
+
+def existing_keys(target):
+    """Radio keys for the target's current tags ('' when unset)."""
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
+        from fange_tagio import Tags
+
+        tags = Tags(target)
+        level = tags.get("FANGE_LEVEL") or ""
+        vocal_bool = tags.get("FANGE_VOCAL_BOOL") or ""
+        energy = normalize_energy(tags.get("FANGE_ENERGY") or "")
+    except Exception:
+        return ("", "", "")
+
+    vocal_key = {"true": "o", "false": "n"}.get(vocal_bool, "")
+    energy_key = next(
+        (key for key, val in ENERGY_BY_KEY.items() if val == energy), ""
+    )
+    return (level if level in {"0", "1", "2", "3", "4"} else "",
+            vocal_key, energy_key)
+
+
+def save_output(level_key, vocal_key, energy_key):
+    return "save:{}|{}|{}".format(
+        level_key,
+        VOCAL_BY_KEY.get(vocal_key, ""),
+        ENERGY_BY_KEY.get(energy_key, ""),
+    )
+
+
+def fortune_text():
+    fortune = shutil.which("fortune")
+    if not fortune:
+        return ""
+    try:
+        result = subprocess.run(
+            [fortune, "-s"], capture_output=True, text=True, timeout=2,
+        )
+    except Exception:
+        return ""
+    return result.stdout.strip() if result.returncode == 0 else ""
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        prog="fange-dialog",
+        description="GTK rating dialog for a Fange target song.",
+        allow_abbrev=False,
+    )
+    parser.add_argument("--target", required=True, help="Target audio file")
+    parser.add_argument("--title", default=None,
+                        help="Display title (default: target basename)")
+    args = parser.parse_args()
+
+    try:
+        import gi
+
+        gi.require_version("Gtk", "3.0")
+        from gi.repository import Gdk, Gtk
+    except Exception as error:
+        print(f"fange-dialog: GTK 3 bindings unavailable: {error}",
+              file=sys.stderr)
+        print("  Debian/Ubuntu: sudo apt install python3-gi gir1.2-gtk-3.0",
+              file=sys.stderr)
+        return 2
+
+    target = args.target
+    title = args.title or Path(target).name
+    preselected = existing_keys(target)
+
+    dialog = Gtk.Dialog(title=f"Fange — {Path(target).name}")
+    dialog.set_default_size(580, -1)
+    dialog.set_keep_above(True)
+    dialog.set_modal(True)
+
+    dialog.add_buttons(
+        "Supprimer", RESPONSE_DELETE,
+        "Restaurer dernier", RESPONSE_RESTORE,
+        "Réécouter", RESPONSE_REPLAY,
+        "Ignorer", Gtk.ResponseType.CANCEL,
+        "Enregistrer", Gtk.ResponseType.OK,
+    )
+    dialog.set_default_response(Gtk.ResponseType.OK)
+
+    content_parent = dialog.get_content_area()
+    outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL,
+                    spacing=12, margin=16)
+    content_parent.add(outer)
+
+    title_label = Gtk.Label(label=title, xalign=0)
+    title_label.set_line_wrap(True)
+    outer.pack_start(title_label, False, False, 0)
+
+    path_label = Gtk.Label(label=target, xalign=0)
+    path_label.set_selectable(True)
+    path_label.set_line_wrap(True)
+    outer.pack_start(path_label, False, False, 0)
+
+    fortune = fortune_text()
+    if fortune:
+        fortune_label = Gtk.Label(label=fortune, xalign=0)
+        fortune_label.set_line_wrap(True)
+        outer.pack_start(fortune_label, False, False, 0)
+
+    grid = Gtk.Grid(column_spacing=16, row_spacing=12)
+    outer.pack_start(grid, False, False, 0)
+
+    groups = []
+    for row, (label, choices) in enumerate(GROUPS):
+        grid.attach(Gtk.Label(label=label, xalign=0), 0, row, 1, 1)
+        buttons = {}
+        leader = None
+        for column, (key, text) in enumerate(choices, 1):
+            button = Gtk.RadioButton.new_with_label_from_widget(
+                leader, text)
+            if leader is None:
+                leader = button
+            grid.attach(button, column, row, 1, 1)
+            buttons[key] = button
+        buttons[preselected[row] if preselected[row] in buttons else ""].set_active(True)
+        groups.append(buttons)
+
+    hint = Gtk.Label(
+        label="Touches : 0–4 niveau · o/n voix · b/m/h énergie · "
+              "d supprimer · r réécouter · l restaurer dernier · "
+              "Entrée enregistrer · Échap ignorer — = ne pas toucher",
+        xalign=0,
+    )
+    hint.set_line_wrap(True)
+    outer.pack_start(hint, False, False, 0)
+
+    last_group = [0]
+
+    def keyboard(window, event):
+        if event.keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter):
+            window.response(Gtk.ResponseType.OK)
+            return True
+        if event.keyval == Gdk.KEY_Escape:
+            window.response(Gtk.ResponseType.CANCEL)
+            return True
+        if event.keyval in (Gdk.KEY_minus, Gdk.KEY_KP_Subtract):
+            groups[last_group[0]][""].set_active(True)
+            return True
+
+        char = chr(Gdk.keyval_to_unicode(event.keyval)).lower()
+        if char == "d":
+            window.response(RESPONSE_DELETE)
+            return True
+        if char == "r":
+            window.response(RESPONSE_REPLAY)
+            return True
+        if char == "l":
+            window.response(RESPONSE_RESTORE)
+            return True
+
+        for index, buttons in enumerate(groups):
+            if char in buttons and char != "":
+                # Pressing the active shortcut again clears the group.
+                if buttons[char].get_active():
+                    buttons[""].set_active(True)
+                else:
+                    buttons[char].set_active(True)
+                last_group[0] = index
+                return True
+        return False
+
+    dialog.connect("key-press-event", keyboard)
+    dialog.show_all()
+
+    try:
+        response = dialog.run()
+    finally:
+        dialog.destroy()
+
+    if response == Gtk.ResponseType.OK:
+        keys = [
+            next(key for key, button in group.items()
+                 if button.get_active())
+            for group in groups
+        ]
+        print(save_output(*keys), flush=True)
+        return 0
+    if response == RESPONSE_DELETE:
+        print("delete", flush=True)
+        return 0
+    if response == RESPONSE_RESTORE:
+        print("restore", flush=True)
+        return 0
+    if response == RESPONSE_REPLAY:
+        print("replay", flush=True)
+        return 0
+
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

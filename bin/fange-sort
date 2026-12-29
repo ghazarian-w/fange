@@ -54,6 +54,9 @@ set -euo pipefail
 #    These DO apply the minimum-played guard: pressing a shortcut
 #    just after the song changed (heard < FANGE_MIN_PLAY_SECONDS)
 #    is ignored, so the next song is never rated by accident.
+#    ANY invocation first dismisses a previously open sorting
+#    dialog: a newer invocation (shortcut, hook, or new dialog)
+#    always supersedes the open window.
 #
 # Invariant: a sorted song is removed from the evaluation queue /
 # playlist, so it cannot be heard again in this sorting session,
@@ -838,6 +841,19 @@ replay_song() {
 # Dialog (song-end) mode
 # ------------------------------------------------------------
 
+dismiss_sorting_window() {
+    # Kill any open fange-dialog window. Called on EVERY fange-sort
+    # invocation (see main): a shortcut press dismisses a dialog
+    # left open instead of using it, and a new dialog launch
+    # replaces the previous one (latest invocation wins). The
+    # displaced dialog's launcher sees exit 137 and returns
+    # silently, so no action is ever applied twice.
+    command -v pkill >/dev/null 2>&1 || return 0
+    if pkill -9 -f 'fange-dialog' >/dev/null 2>&1; then
+        sleep 0.1
+    fi
+}
+
 acquire_dialog_lock() {
     # Only one sorting dialog at a time. Latest launch wins (as in
     # the legacy script): if another dialog holds the lock, kill
@@ -1106,6 +1122,9 @@ main() {
             *) break ;;
         esac
     done
+
+    # Any invocation dismisses a previous sorting window.
+    dismiss_sorting_window
 
     # --help works with no player running.
     if [[ ${1:-} == -h || ${1:-} == --help ]]; then

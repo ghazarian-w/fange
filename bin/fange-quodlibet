@@ -568,12 +568,16 @@ prompt_dialog() {
     # Dialog output (one line):
     #   save:<level>|<vocal>|<energy>   (empty field = untouched)
     #   delete | restore | replay
-    # Save semantics: a non-empty level sorts the song exactly like
-    # the legacy dialog (fange-rate, queue removal, counter/credit;
-    # Voix/Energie are written first via fange-tag). A save with an
-    # empty level but Voix/Energie set is metadata-only: the tags
-    # are updated, but the song stays in the queue and gets no
-    # counter credit. A save with everything empty is a no-op.
+    # Save semantics: FANGE_LEVEL is a tag like any other, but a
+    # non-empty level field is the trigger for the full sorting
+    # action (exactly like the legacy dialog: fange-rate stamps
+    # FANGE_EVALUATED_DATE and updates the level playlists, the
+    # song is unqueued, counter/credit are bumped; Voix/Energie
+    # are written first via fange-tag). A save with an empty level
+    # but Voix/Energie set is tags-only: only those tags change --
+    # FANGE_LEVEL itself is left untouched and the song is NOT
+    # sorted (stays queued, no date/playlists/counter/credit).
+    # A save with everything empty is a no-op.
     local target=${1:-}
     local now='' title='' selection='' err_text=''
     local level='' vocal='' energy=''
@@ -642,8 +646,8 @@ prompt_dialog() {
             apply_extra_tags "$target" "$vocal" "$energy" || return 1
 
             if [[ -z $level ]]; then
-                log_action "METADATA : $target vocal=$vocal energy=$energy"
-                notify_user "METADATA : $target"
+                log_action "TAGS-ONLY : $target vocal=$vocal energy=$energy"
+                notify_user "TAGS-ONLY : $target"
                 return 0
             fi
 

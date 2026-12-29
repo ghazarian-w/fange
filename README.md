@@ -93,8 +93,9 @@ Environment variables take precedence over the config file. Key variables:
     `—` means
     "leave that metadata untouched". Saving with a level sorts the
     song (Voix/Énergie are written via `fange-tag` to
-    `FANGE_VOCAL_BOOL`/`FANGE_ENERGY` first); saving with only
-    Voix/Énergie updates just those tags and leaves the song queued.
+    `FANGE_VOCAL_BOOL`/`FANGE_ENERGY` first); saving with the level
+    left at `—` is tags-only: only Voix/Énergie change, `FANGE_LEVEL`
+    is untouched and the song is not sorted (it stays queued).
     *Réécouter* replays the pinned target song, even if Quod Libet
     has already advanced to the next one. If no dialog appears,
     `fange-quodlibet` now shows a critical notification and logs

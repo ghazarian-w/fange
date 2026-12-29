@@ -5,7 +5,7 @@ set -euo pipefail
 # fange-sort -- player-independent Fange front-end
 # =================================================
 # One script, two players (Quod Libet via its CLI, Audacious via
-# audtool). All the sorting logic -- rating, extra tags, counter /
+# audtool). All the sorting logic -- rating, extra tags,
 # leisure-time credit, deletion, restore-last, the GTK
 # dialog -- is shared; only the small player backend differs
 # (current file, elapsed time, playlist removal, replay, seek).
@@ -62,9 +62,9 @@ set -euo pipefail
 # Playback is only advanced if the sorted song is still the
 # current one; a song that started meanwhile is never skipped.
 #
-# Every sorted/deleted song bumps the sorted counter
-# and credits sorting time via 'timer add-seconds' (legacy
-# $scoreMus), which maintains the leisure timer.
+# Every sorted/deleted song credits sorting time via
+# 'timer add-seconds' (30 seconds by default), which
+# maintains the leisure timer.
 
 # ------------------------------------------------------------
 # Configuration (optional config file, environment overrides it)
@@ -129,13 +129,12 @@ session.
 Configuration (config file or environment):
   FANGE_PLAYER             quodlibet | audacious (default: auto-detect)
   FANGE_PLAYLIST_DIR       M3U playlist directory (for fange-rate)
-  FANGE_STATE_DIR          Log/count/last state (default: ~/.local/state/fange)
+  FANGE_STATE_DIR          Log/last state (default: ~/.local/state/fange)
   FANGE_LOG_FILE           Action log (default: $FANGE_STATE_DIR/quodlibet.log)
-  FANGE_SORTED_COUNT_FILE  Sorted counter (default: $FANGE_STATE_DIR/Sortedmusiccount.txt)
   FANGE_SORTED_CREDIT_SECONDS
                            Seconds credited per sorted song via
-                           'timer add-seconds' (legacy $scoreMus
-                           fallback; empty/unset disables time credit)
+                           'timer add-seconds' (default: 30;
+                           set empty to disable time credit)
   FANGE_LAST_LOG           Last sorted file (default: $FANGE_STATE_DIR/Last.log)
   FANGE_CURRENT_FILE       Current song file (default: $FANGE_STATE_DIR/Currentlyplaying.txt)
   FANGE_DIALOG_LOCK_FILE   Single-instance dialog lock (default: $FANGE_STATE_DIR/quodlibet-dialog.lock)
@@ -165,11 +164,10 @@ state_dir="${FANGE_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/fange}"
 # The .log/.lock file names keep their historical "quodlibet" names
 # so existing state (logs, leisure interlock) continues seamlessly.
 log_file="${FANGE_LOG_FILE:-$state_dir/quodlibet.log}"
-# Legacy SharedFunctions names are honoured as fallbacks so an
-# environment that still exports musicCount/scoreMus
-# (e.g. hotkey launchers sourcing it) keeps interlocking exactly.
-sorted_count_file="${FANGE_SORTED_COUNT_FILE:-${musicCount:-$state_dir/Sortedmusiccount.txt}}"
-sorted_credit_seconds="${FANGE_SORTED_CREDIT_SECONDS:-${scoreMus:-}}"
+# The credit is defined in the Fange config
+# (FANGE_SORTED_CREDIT_SECONDS); unset means the default of
+# 30 seconds per sorted/deleted song, empty disables it.
+sorted_credit_seconds="${FANGE_SORTED_CREDIT_SECONDS-30}"
 last_log="${FANGE_LAST_LOG:-$state_dir/Last.log}"
 current_file="${FANGE_CURRENT_FILE:-$state_dir/Currentlyplaying.txt}"
 dialog_lock_file="${FANGE_DIALOG_LOCK_FILE:-$state_dir/quodlibet-dialog.lock}"
@@ -364,7 +362,7 @@ play_now() {
 }
 
 # ------------------------------------------------------------
-# Notifications, logging, counter + sorting-time credit
+# Notifications, logging + sorting-time credit
 # ------------------------------------------------------------
 
 notify_user() {
@@ -395,22 +393,6 @@ credit_sorted_time() {
     [[ -n $sorted_credit_seconds ]] || return 0
     command -v timer >/dev/null 2>&1 || return 0
     timer add-seconds "$sorted_credit_seconds" || true
-}
-
-bump_sorted_count() {
-    # Counter + time credit, as in legacy removeFromList().
-    # Empty FANGE_SORTED_COUNT_FILE disables the counter;
-    # empty credit disables only the time credit.
-    local count=0
-    if [[ -n $sorted_count_file ]]; then
-        mkdir -p -- "$(dirname -- "$sorted_count_file")"
-        if [[ -f $sorted_count_file ]]; then
-            count=$(cat -- "$sorted_count_file")
-            [[ $count =~ ^[0-9]+$ ]] || count=0
-        fi
-        printf '%d\n' $(( count + 1 )) > "$sorted_count_file"
-    fi
-    credit_sorted_time
 }
 
 # ------------------------------------------------------------
@@ -589,7 +571,7 @@ set_level() {
         return 1
     fi
 
-    bump_sorted_count
+    credit_sorted_time
 
     # The rating is attached to the pinned target regardless of
     # what is playing now. Removal targets that exact file;
@@ -611,7 +593,7 @@ delete_current() {
     gio trash -- "$expected" || die "Failed to trash: $expected"
     log_action "DELETED : $expected"
     notify_user "Deleted" "$(display_path "$expected")"
-    bump_sorted_count
+    credit_sorted_time
     remove_from_evaluation "$expected"
 }
 
@@ -801,11 +783,11 @@ prompt_dialog() {
     # non-empty level field is the trigger for the full sorting
     # action (exactly like the legacy dialog: fange-rate stamps
     # FANGE_EVALUATED_DATE and updates the level playlists, the
-    # song is unqueued/removed, counter/credit are bumped;
+    # song is unqueued/removed, sorting-time credit is given;
     # Voix/Energie are written first via fange-tag). A save with an
     # empty level but Voix/Energie set is tags-only: only those
     # tags change -- FANGE_LEVEL itself is left untouched and the
-    # song is NOT sorted (stays queued, no date/playlists/counter).
+    # song is NOT sorted (stays queued, no date/playlists/credit).
     # A save with everything empty is a no-op.
     local target=${1:-} song_ended=${2:-0}
     local now='' title='' selection='' err_text=''

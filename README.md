@@ -137,9 +137,10 @@ Environment variables take precedence over the config file. Key variables:
   are regenerated from tags with `fange-rebuild`. `--restore-last`
   puts the last sorted song back and plays it, so it can be
   re-heard and re-sorted. Every
-  sorted song bumps the counter and credits sorting time via
-  `timer add-seconds` (`FANGE_SORTED_CREDIT_SECONDS`, legacy
-  `$scoreMus` fallback), which maintains the leisure timer.
+  sorted/deleted song credits sorting time via
+  `timer add-seconds` (`FANGE_SORTED_CREDIT_SECONDS`, defined
+  as 30 seconds per song in the config), which maintains the
+  leisure timer.
 
 ## Metadata Tags
 

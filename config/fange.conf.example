@@ -25,14 +25,15 @@
 # FANGE_PLAYER="quodlibet"
 # FANGE_AUDTOOL_BIN="audtool"
 #
-# State directory for log / sorted counter / Last.log / Currentlyplaying.txt
+# State directory for log / Last.log / Currentlyplaying.txt
 # FANGE_STATE_DIR="$HOME/.local/state/fange"
 #
 # Hotkey mode only: ignore actions until a song has played this long.
 # (Dialog/song-end mode has no guard: the song has been heard in full.)
 # FANGE_MIN_PLAY_SECONDS="5"
 #
-# Leisure-time interlock: seconds credited per sorted song via
-# 'timer add-seconds' (legacy $scoreMus fallback). The timer tool
-# owns all timer state. Leave unset/empty to disable the credit.
-# FANGE_SORTED_CREDIT_SECONDS="..."
+# Leisure-time interlock: seconds credited per sorted/deleted
+# song via 'timer add-seconds'. The timer tool owns all timer
+# state (and the counting). Default is 30 seconds per song;
+# set empty to disable the credit.
+FANGE_SORTED_CREDIT_SECONDS="30"

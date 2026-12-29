@@ -32,8 +32,7 @@
 # (Dialog/song-end mode has no guard: the song has been heard in full.)
 # FANGE_MIN_PLAY_SECONDS="5"
 #
-# Leisure-time interlock: seconds credited per sorted song (legacy
-# $scoreMus) into the temp-time file your leisure counter reads
-# (legacy $tempCount). Leave unset/empty to disable the time credit.
+# Leisure-time interlock: seconds credited per sorted song via
+# 'timer add-seconds' (legacy $scoreMus fallback). The timer tool
+# owns all timer state. Leave unset/empty to disable the credit.
 # FANGE_SORTED_CREDIT_SECONDS="..."
-# FANGE_SORTED_TIME_FILE="$HOME/.local/state/fange/tempCount.txt"

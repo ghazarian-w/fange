@@ -70,7 +70,7 @@ Paths are never hardcoded. Set them in `~/.config/fange/config` (see
 Environment variables take precedence over the config file. Key variables:
 `FANGE_PLAYLIST_DIR`, `FANGE_MUSIC_DIR`, `FANGE_BACKUP_DIR`,
 `FANGE_STATE_DIR`, `FANGE_MIN_PLAY_SECONDS`,
-`FANGE_SORTED_CREDIT_SECONDS`, `FANGE_SORTED_TIME_FILE`.
+`FANGE_SORTED_CREDIT_SECONDS`.
 
 ## Player front-ends
 
@@ -137,9 +137,9 @@ Environment variables take precedence over the config file. Key variables:
   are regenerated from tags with `fange-rebuild`. `--restore-last`
   puts the last sorted song back and plays it, so it can be
   re-heard and re-sorted. Every
-  sorted song bumps the counter and credits sorting time
-  (`FANGE_SORTED_CREDIT_SECONDS` → `FANGE_SORTED_TIME_FILE`, the
-  file the leisure-time counter reads).
+  sorted song bumps the counter and credits sorting time via
+  `timer add-seconds` (`FANGE_SORTED_CREDIT_SECONDS`, legacy
+  `$scoreMus` fallback), which maintains the leisure timer.
 
 ## Metadata Tags
 

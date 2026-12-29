@@ -63,8 +63,8 @@ set -euo pipefail
 # current one; a song that started meanwhile is never skipped.
 #
 # Every sorted/deleted song bumps the sorted counter
-# and credits sorting time (legacy: timer add-seconds $scoreMus), which
-# the leisure-time counter reads.
+# and credits sorting time via 'timer add-seconds' (legacy
+# $scoreMus), which maintains the leisure timer.
 
 # ------------------------------------------------------------
 # Configuration (optional config file, environment overrides it)
@@ -132,11 +132,10 @@ Configuration (config file or environment):
   FANGE_STATE_DIR          Log/count/last state (default: ~/.local/state/fange)
   FANGE_LOG_FILE           Action log (default: $FANGE_STATE_DIR/quodlibet.log)
   FANGE_SORTED_COUNT_FILE  Sorted counter (default: $FANGE_STATE_DIR/Sortedmusiccount.txt)
-  FANGE_SORTED_TIME_FILE   Credited sorting-time file the leisure
-                           counter reads (default: $FANGE_STATE_DIR/tempCount.txt)
   FANGE_SORTED_CREDIT_SECONDS
-                           Seconds credited per sorted song (legacy
-                           $scoreMus; empty/unset disables time credit)
+                           Seconds credited per sorted song via
+                           'timer add-seconds' (legacy $scoreMus
+                           fallback; empty/unset disables time credit)
   FANGE_LAST_LOG           Last sorted file (default: $FANGE_STATE_DIR/Last.log)
   FANGE_CURRENT_FILE       Current song file (default: $FANGE_STATE_DIR/Currentlyplaying.txt)
   FANGE_DIALOG_LOCK_FILE   Single-instance dialog lock (default: $FANGE_STATE_DIR/quodlibet-dialog.lock)
@@ -167,10 +166,9 @@ state_dir="${FANGE_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/fange}"
 # so existing state (logs, leisure interlock) continues seamlessly.
 log_file="${FANGE_LOG_FILE:-$state_dir/quodlibet.log}"
 # Legacy SharedFunctions names are honoured as fallbacks so an
-# environment that still exports musicCount/tempCount/scoreMus
+# environment that still exports musicCount/scoreMus
 # (e.g. hotkey launchers sourcing it) keeps interlocking exactly.
 sorted_count_file="${FANGE_SORTED_COUNT_FILE:-${musicCount:-$state_dir/Sortedmusiccount.txt}}"
-sorted_time_file="${FANGE_SORTED_TIME_FILE:-${tempCount:-$state_dir/tempCount.txt}}"
 sorted_credit_seconds="${FANGE_SORTED_CREDIT_SECONDS:-${scoreMus:-}}"
 last_log="${FANGE_LAST_LOG:-$state_dir/Last.log}"
 current_file="${FANGE_CURRENT_FILE:-$state_dir/Currentlyplaying.txt}"
@@ -390,13 +388,19 @@ log_action() {
 }
 
 credit_sorted_time() {
-    timer add-seconds $scoreMus
+    # Sorting is not leisure time, but it earns leisure time. The
+    # timer tool owns all timer state; fange-sort only reports the
+    # credit. Best effort: a missing/failing timer must never
+    # break sorting itself (the song is already rated by now).
+    [[ -n $sorted_credit_seconds ]] || return 0
+    command -v timer >/dev/null 2>&1 || return 0
+    timer add-seconds "$sorted_credit_seconds" || true
 }
 
 bump_sorted_count() {
     # Counter + time credit, as in legacy removeFromList().
-    # Empty FANGE_SORTED_COUNT_FILE disables
-    # the counter; empty credit disables only the time credit.
+    # Empty FANGE_SORTED_COUNT_FILE disables the counter;
+    # empty credit disables only the time credit.
     local count=0
     if [[ -n $sorted_count_file ]]; then
         mkdir -p -- "$(dirname -- "$sorted_count_file")"

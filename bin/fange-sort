@@ -1033,7 +1033,12 @@ detect_player() {
     [[ -n $player ]] && return 0
 
     if command -v "$ql_bin" >/dev/null 2>&1; then
-        ql_status=$("$ql_bin" --status 2>/dev/null | awk 'NR == 1 { print $1 }')
+        # NOTE: the || true is load-bearing. When QL is not running,
+        # `quodlibet --status` exits 1 (message on stderr, discarded
+        # here); under set -eo pipefail the bare assignment would
+        # abort the whole script silently before Audacious is even
+        # probed. Same protection pattern as every other probe.
+        ql_status=$("$ql_bin" --status 2>/dev/null | awk 'NR == 1 { print $1 }') || true
         case $ql_status in
             playing|paused) ql_up=1 ;;
         esac

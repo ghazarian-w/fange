@@ -114,11 +114,18 @@ Environment variables take precedence over the config file. Key variables:
     - Quod Libet (song-ended plugin): `fange-sort --from-quodlibet --dialog --target <ended-file>`
       (plugins still calling `fange-quodlibet` keep working via the shim)
     - Audacious: enable the *Song Change* plugin (Preferences → Plugins →
-      General) and set *Command to run toward the end of a song* to
-      `fange-sort --from-audacious --dialog --target "%f"`
-      (`%f` is the ending song; `file://` URIs returned by Audacious are
-      normalized automatically). As with the legacy script, repeat-one
-      makes the ended song the current one when the dialog acts.
+      General) and put
+      `fange-sort --from-audacious --dialog --song-ended`
+      in *Command to run when Audacious starts a new song* (the field
+      the legacy script used). At that point Audacious has already
+      advanced to the next song, so `--song-ended` first goes back one
+      song (`--playlist-reverse`, the legacy trick): the ended song
+      becomes current again, loops while the dialog is open, and is
+      pinned as the target. **Repeat-one must be OFF in Audacious** —
+      with it, Audacious considers the song as never ending and no
+      new-song event fires at all. (The *toward the end of a song*
+      field also works with `--target "%f"`; no reverse happens then,
+      and `file://` URIs returned by Audacious are normalized.)
   - *Hotkey mode* (`-0`…`-4`, `-F`, `-D`, `-K`, `-C`): applies at any
     moment to the currently playing song, so the guard **does**
     apply — actions are ignored until a song has played

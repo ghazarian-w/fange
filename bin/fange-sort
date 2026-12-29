@@ -15,8 +15,18 @@ set -euo pipefail
 #      as leading arguments. Song-end hooks ALWAYS pass this, so
 #      no detection (and no guessing) happens then:
 #        Quod Libet plugin:  fange-sort --from-quodlibet --dialog --target FILE
-#        Audacious Song Change ("toward the end of a song"):
-#                            fange-sort --from-audacious --dialog --target "%f"
+#        Audacious Song Change ("starts a new song", the field
+#        the legacy script used):
+#                            fange-sort --from-audacious --dialog --song-ended
+#        Audacious has already advanced to the next song at that
+#        point, so --song-ended first runs --playlist-reverse:
+#        the ended song becomes current again and loops while the
+#        dialog is open (the legacy trick). Repeat-one must be OFF
+#        in Audacious: with it, Audacious considers the song as
+#        never ending and no new-song event fires at all.
+#        (The "toward the end of a song" field also works, passing
+#        the ending file explicitly: --dialog --target "%f";
+#        no reverse happens then, the target is already known.)
 #   2. $FANGE_PLAYER (config file or environment).
 #   3. Auto-detection for hotkeys: probe Quod Libet (--status) and
 #      Audacious (audtool --current-song-filename). If both are
@@ -76,7 +86,7 @@ die() {
 usage() {
     cat <<'EOF'
 Usage: fange-sort [OPTION]
-       fange-sort --dialog [--target FILE]
+       fange-sort --dialog [--target FILE] [--song-ended]
 
 Player-independent front-end for Fange ratings (Quod Libet and
 Audacious share one shortcut set).
@@ -95,8 +105,14 @@ target pinned at launch and shown, only one dialog at a time):
   (no argument)            GTK dialog (fange-dialog): Niveau 0-4, Voix,
                            Énergie, Supprimer, Restaurer dernier, Réécouter
   --dialog [--target FILE] Same dialog, optionally pinning FILE as the
-                           target (the song that just ended; player
-                           hooks pass it, Audacious passes "%f")
+      [--song-ended]         target (the song that just ended; player
+                           hooks pass it, Audacious may pass "%f").
+                           --song-ended marks a song-end hook call:
+                           in Audacious without --target the script
+                           first goes back one song (--playlist-reverse,
+                           legacy behaviour) so the ended song loops
+                           while the dialog is open, then pins it.
+                           Repeat-one must be OFF in Audacious.
 
 Hotkey mode (minimum-played guard applies):
   -0, -1, -2, -3, -4       Rate current song, remove it, advance
@@ -487,10 +503,18 @@ aud_position_is() {
 aud_find_in_playlist() {
     # Echo the verified playlist position of TARGET in the playing
     # playlist, or return 1 if it is not there. One --playlist-save
-    # dumps the whole playlist; the position numbering is then
-    # confirmed with --playlist-song-filename before being trusted.
+    # dumps the whole playlist (one audtool call instead of one per
+    # entry -- playlists here can hold tens of thousands of songs);
+    # the throwaway dump is deleted immediately and Audacious does
+    # not keep it. The .m3u suffix is REQUIRED: Audacious picks the
+    # save format by file extension and pops up a GUI error dialog
+    # ("extension not supported") for extensionless names. Position
+    # numbering is confirmed with --playlist-song-filename before
+    # being trusted. Normal paths (target still current) never get
+    # here -- see aud_remove_from_evaluation's fast path.
     local target=$1 tmp='' line='' n=0 norm=''
-    tmp=$(mktemp "${TMPDIR:-/tmp}/fange-playlist.XXXXXX") || return 1
+    tmp=$(mktemp --suffix=.m3u "${TMPDIR:-/tmp}/fange-playlist.XXXXXX" 2>/dev/null ||
+          mktemp "${TMPDIR:-/tmp}/fange-playlist.XXXXXX.m3u") || return 1
     if ! aud --playlist-save "$tmp" >/dev/null 2>&1; then
         rm -f -- "$tmp"
         return 1
@@ -841,15 +865,16 @@ dialog_failure() {
 prompt_dialog() {
     # Was: the no-argument Zenity branch, now driven by the GTK
     # fange-dialog program (Niveau/Voix/Energie radio groups, see
-    # bin/fange-dialog). The legacy --playlist-reverse is not
-    # reproduced: instead the target is pinned here, shown in the
+    # bin/fange-dialog). The target is pinned here, shown in the
     # dialog, and every action applies to that pinned file -- so
-    # whether the player loops the song (repeat), auto-advances,
-    # or Reecouter must replay the ended song, the action cannot
-    # be redirected to the next song. No minimum-played guard in
-    # this mode: the song has ended, i.e. it has been heard in full.
-    # Optional argument: target file (song-ended hooks should
-    # pass the song that just ended).
+    # whether the player loops the song, auto-advances, or
+    # Reecouter must replay the ended song, the action cannot be
+    # redirected to the next song. No minimum-played guard in this
+    # mode: the song has ended, i.e. it has been heard in full.
+    # Arguments: optional target file (song-ended hooks should
+    # pass the song that just ended when they know it), and a
+    # --song-ended flag (Audacious: reverse back to the ended song
+    # first, see below).
     #
     # Dialog output (one line):
     #   save:<level>|<vocal>|<energy>   (empty field = untouched)
@@ -864,10 +889,10 @@ prompt_dialog() {
     # tags change -- FANGE_LEVEL itself is left untouched and the
     # song is NOT sorted (stays queued, no date/playlists/counter).
     # A save with everything empty is a no-op.
-    local target=${1:-}
+    local target=${1:-} song_ended=${2:-0}
     local now='' title='' selection='' err_text=''
     local level='' vocal='' energy=''
-    local dialog_status=0 dialog_err=''
+    local dialog_status=0 dialog_err='' tries=0
 
     # Fall back to PATH when the sibling binary is missing (e.g. a
     # --copy install made before fange-dialog existed), unless
@@ -886,6 +911,27 @@ prompt_dialog() {
     if command -v pkill >/dev/null 2>&1; then
         pkill -9 -f 'fange-dialog' >/dev/null 2>&1 || true
         sleep 0.1
+    fi
+
+    # Audacious song-end hook, no explicit target: the player has
+    # already advanced to the NEXT song (that's what fired the
+    # hook). Go back one (--playlist-reverse, the legacy trick):
+    # the ended song becomes current again and loops while the
+    # dialog is open, and is then pinned as the target. This is
+    # deliberately NOT repeat-one -- with repeat-one Audacious
+    # considers the song as never ending, so no new-song event
+    # fires in the first place. An explicit --target (e.g. "%f"
+    # from the toward-end field) suppresses the reverse: the
+    # ended file is already known. Manual --dialog calls never
+    # pass --song-ended, so they pin the current song directly.
+    if [[ -z $target && $song_ended == 1 && $player == audacious ]]; then
+        aud --playlist-reverse >/dev/null 2>&1 || true
+        while (( tries < 10 )); do
+            target=$(current_filename 2>/dev/null || true)
+            [[ -n $target ]] && break
+            sleep 0.1
+            tries=$(( tries + 1 ))
+        done
     fi
 
     if [[ -n $target ]]; then
@@ -1049,24 +1095,34 @@ main() {
     validate_player
 
     if (( $# == 0 )); then
-        prompt_dialog ""
+        prompt_dialog "" 0
         return $?
     fi
 
     case $1 in
-        --dialog)
+        --dialog|--song-ended)
+            local song_ended=0 t=''
+            [[ $1 == --song-ended ]] && song_ended=1
             shift
-            if (( $# == 0 )); then
-                prompt_dialog ""
-            elif (( $# == 2 )) && [[ $1 == --target ]]; then
-                local t=''
-                t=$(normalize_path "$2")
-                [[ -f $t ]] || die "Target file does not exist: $2"
-                prompt_dialog "$t"
-            else
-                usage >&2
-                return 2
-            fi
+            while (( $# > 0 )); do
+                case $1 in
+                    --song-ended)
+                        song_ended=1
+                        shift
+                        ;;
+                    --target)
+                        (( $# == 2 )) || { usage >&2; return 2; }
+                        t=$(normalize_path "$2")
+                        [[ -f $t ]] || die "Target file does not exist: $2"
+                        shift 2
+                        ;;
+                    *)
+                        usage >&2
+                        return 2
+                        ;;
+                esac
+            done
+            prompt_dialog "$t" "$song_ended"
             return $?
             ;;
         --target)
@@ -1074,7 +1130,7 @@ main() {
             local t=''
             t=$(normalize_path "$2")
             [[ -f $t ]] || die "Target file does not exist: $2"
-            prompt_dialog "$t"
+            prompt_dialog "$t" 0
             return $?
             ;;
     esac

@@ -202,8 +202,8 @@ fi
 
 normalize_path() {
     # Accept a plain path or a file:// URI (Audacious may hand us
-    # either: audtool output, Song Change %f, and its saved M3U
-    # playlists use file:// URIs with %-encoding). Plain paths are
+    # either: audtool output and Song Change %f use file:// URIs with
+    # %-encoding). Plain paths are
     # returned untouched, so a literal "%20" in a real file name
     # is never mangled.
     local p=$1
@@ -224,6 +224,24 @@ normalize_path() {
             fi
             ;;
     esac
+    printf '%s' "$p"
+}
+
+display_path() {
+    # Short path for notifications: relative to the library root
+    # when the file lives under it, absolute path as fallback.
+    # Roots, in order: $FANGE_MUSIC_DIR, ~/Musique, ~/Music.
+    local p=$1 root=''
+    local -a roots=("${FANGE_MUSIC_DIR:-}" "$HOME/Musique" "$HOME/Music")
+    for root in "${roots[@]}"; do
+        [[ -n $root ]] || continue
+        root=${root/#\~/$HOME}
+        root=${root%/}
+        if [[ $p == "$root"/* ]]; then
+            printf '%s' "${p#"$root"/}"
+            return 0
+        fi
+    done
     printf '%s' "$p"
 }
 
@@ -358,8 +376,7 @@ require_playing_long_enough() {
     (( min_play_seconds == 0 )) && return 0
     elapsed=$(elapsed_seconds)
     if (( elapsed <= min_play_seconds )); then
-        notify_user "FANGE: action ignored" \
-            "Only ${elapsed}s played (minimum ${min_play_seconds}s)"
+        notify_user "Ignored" "${elapsed}s"
         return 1
     fi
 }
@@ -501,45 +518,36 @@ aud_position_is() {
 }
 
 aud_find_in_playlist() {
-    # Echo the verified playlist position of TARGET in the playing
-    # playlist, or return 1 if it is not there. One --playlist-save
-    # dumps the whole playlist (one audtool call instead of one per
-    # entry -- playlists here can hold tens of thousands of songs);
-    # the throwaway dump is deleted immediately and Audacious does
-    # not keep it. The .m3u suffix is REQUIRED: Audacious picks the
-    # save format by file extension and pops up a GUI error dialog
-    # ("extension not supported") for extensionless names. Position
-    # numbering is confirmed with --playlist-song-filename before
-    # being trusted. Normal paths (target still current) never get
-    # here -- see aud_remove_from_evaluation's fast path.
-    local target=$1 tmp='' line='' n=0 norm=''
-    tmp=$(mktemp --suffix=.m3u "${TMPDIR:-/tmp}/fange-playlist.XXXXXX" 2>/dev/null ||
-          mktemp "${TMPDIR:-/tmp}/fange-playlist.XXXXXX.m3u") || return 1
-    if ! aud --playlist-save "$tmp" >/dev/null 2>&1; then
-        rm -f -- "$tmp"
-        return 1
-    fi
-    while IFS= read -r line || [[ -n $line ]]; do
-        case $line in
-            \#*|'') continue ;;  # #EXTM3U / #EXTINF / blanks
-        esac
-        n=$(( n + 1 ))
-        norm=$(normalize_path "$line")
-        if [[ $norm == "$target" ]]; then
-            rm -f -- "$tmp"
-            # audtool positions are 0-based (n-1); confirm, and
-            # fall back to 1-based rather than delete blindly.
-            if aud_position_is $(( n - 1 )) "$target"; then
-                printf '%s' $(( n - 1 ))
-            elif aud_position_is "$n" "$target"; then
-                printf '%s' "$n"
-            else
-                printf '%s' $(( n - 1 ))
-            fi
+    # Echo the playlist position of TARGET in the playing playlist,
+    # or return 1 if it is not there. No temporary playlist dump:
+    # ask audtool directly with --playlist-song-filename, searching
+    # outward from the current position (previous song first -- the
+    # usual case after auto-advance -- then following songs). Every
+    # candidate position is verified by that same call before being
+    # returned, and the returned number is used unchanged for
+    # --playlist-delete/--playlist-jump. Normal paths (target still
+    # current) never get here -- see aud_remove_from_evaluation.
+    local target=$1 len='' cur='' off=0 cand=''
+    len=$(aud --playlist-length 2>/dev/null || true)
+    [[ $len =~ ^[0-9]+$ ]] && (( len > 0 )) || return 1
+    cur=$(aud --playlist-position 2>/dev/null || true)
+    [[ $cur =~ ^[0-9]+$ ]] || cur=0
+
+    while (( off < len )); do
+        cand=$(( cur - off ))
+        if (( cand >= 0 )) && aud_position_is "$cand" "$target"; then
+            printf '%s' "$cand"
             return 0
         fi
-    done < "$tmp"
-    rm -f -- "$tmp"
+        if (( off > 0 )); then
+            cand=$(( cur + off ))
+            if (( cand < len )) && aud_position_is "$cand" "$target"; then
+                printf '%s' "$cand"
+                return 0
+            fi
+        fi
+        off=$(( off + 1 ))
+    done
     return 1
 }
 
@@ -609,14 +617,16 @@ apply_extra_tags() {
     [[ -x $tag_bin ]] || die "Cannot execute fange-tag: $tag_bin (set FANGE_TAG_BIN)"
     if ! result=$("$tag_bin" set "$expected" "${pairs[@]}" 2>&1); then
         printf '%s\n' "$result" >&2
-        notify_user "FANGE: Evaluation incomplete" "$result" critical
+        notify_user "Error" "$result" critical
         return 1
     fi
 }
 
 set_level() {
-    # Was: lvlSet(). lvl TARGET GUARD
-    local lvl=$1 expected=$2 apply_guard=$3 message='' result=''
+    # Was: lvlSet(). lvl TARGET GUARD [EXTRA_DESC]
+    # EXTRA_DESC optionally names other metadata just updated by
+    # the caller (dialog Voix/Energie), shown in the notification.
+    local lvl=$1 expected=$2 apply_guard=$3 extra_desc=${4:-} message='' result='' body=''
     local -a rate_args=()
 
     [[ $lvl =~ ^[0-4]$ ]] || die "Rating must be an integer from 0 to 4"
@@ -629,7 +639,7 @@ set_level() {
 
     if ! result=$("$rate_bin" "${rate_args[@]}" 2>&1); then
         printf '%s\n' "$result" >&2
-        notify_user "FANGE: Evaluation incomplete" "$result" critical
+        notify_user "Error" "$result" critical
         return 1
     fi
 
@@ -638,7 +648,7 @@ set_level() {
     mkdir -p -- "$(dirname -- "$last_log")"
     if ! printf '%s\n' "$expected" > "$last_log" ||
        ! log_action "$message"; then
-        notify_user "FANGE: Rating saved, but logging failed" "$expected" critical
+        notify_user "Error" "$(display_path "$expected")" critical
         return 1
     fi
 
@@ -647,12 +657,10 @@ set_level() {
     # The rating is attached to the pinned target regardless of
     # what is playing now. Removal targets that exact file;
     # advancing only happens if the target is still current.
-    if playback_unchanged "$expected"; then
-        notify_user "$message"
-    else
-        notify_user "Level $lvl saved — playback changed" \
-            "Sorted song removed from queue/playlist; current song left alone: $expected"
-    fi
+    # Notification: level, other updated metadata, short path.
+    body=$(display_path "$expected")
+    [[ -n $extra_desc ]] && body+=" · $extra_desc"
+    notify_user "Lvl $lvl" "$body"
     remove_from_evaluation "$expected"
 }
 
@@ -665,7 +673,7 @@ delete_current() {
     # Trash before advancing: if trashing fails, playback stays put.
     gio trash -- "$expected" || die "Failed to trash: $expected"
     log_action "DELETED : $expected"
-    notify_user "DELETED : $expected"
+    notify_user "Deleted" "$(display_path "$expected")"
     bump_sorted_count
     remove_from_evaluation "$expected"
 }
@@ -676,7 +684,7 @@ keep_current() {
     local expected=$1 apply_guard=$2
     require_guard "$apply_guard" || return 1
     log_action "REMOVED : $expected"
-    notify_user "REMOVED : $expected"
+    notify_user "Removed" "$(display_path "$expected")"
     bump_sorted_count
     remove_from_evaluation "$expected"
 }
@@ -688,7 +696,7 @@ favorite_current() {
     require_guard "$apply_guard" || return 1
     add_to_favorites "$expected"
     log_action "FAVORITED : $expected"
-    notify_user "FAVORITED : $expected"
+    notify_user "Fav" "$(display_path "$expected")"
     bump_sorted_count
     remove_from_evaluation "$expected"
 }
@@ -701,7 +709,7 @@ favorite_conservative() {
     require_guard "$apply_guard" || return 1
     add_to_favorites "$expected"
     log_action "FAVORITED : $expected"
-    notify_user "FAVORITED : $expected"
+    notify_user "Fav" "$(display_path "$expected")"
     bump_sorted_count
 
     total=$(song_length_seconds)
@@ -858,7 +866,7 @@ dialog_failure() {
     # look like "no window appears and nothing happens".
     local message=$1
     printf 'fange-sort: %s\n' "$message" >&2
-    notify_user "FANGE: dialog failed" "$message" critical
+    notify_user "Error" "$message" critical
     log_action "DIALOG ERROR: $message" || true
 }
 
@@ -979,13 +987,24 @@ prompt_dialog() {
 
             apply_extra_tags "$target" "$vocal" "$energy" || return 1
 
+            # Short summary of the other metadata updated above,
+            # for the (short) notification: e.g. "vocal=true energy=low".
+            local extra_desc='' body=''
+            [[ -n $vocal ]] && extra_desc="vocal=$vocal"
+            if [[ -n $energy ]]; then
+                [[ -n $extra_desc ]] && extra_desc+=" "
+                extra_desc+="energy=$energy"
+            fi
+
             if [[ -z $level ]]; then
                 log_action "TAGS-ONLY : $target vocal=$vocal energy=$energy"
-                notify_user "TAGS-ONLY : $target"
+                body=$(display_path "$target")
+                [[ -n $extra_desc ]] && body+=" · $extra_desc"
+                notify_user "Tags" "$body"
                 return 0
             fi
 
-            set_level "$level" "$target" 0
+            set_level "$level" "$target" 0 "$extra_desc"
             ;;
         delete) delete_current "$target" 0 ;;
         restore) restore_last ;;

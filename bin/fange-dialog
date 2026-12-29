@@ -132,19 +132,26 @@ def build_content(Gtk, target, title, preselected):
         else:  # Gtk 3
             outer.pack_start(child, False, False, 0)
 
+    def set_wrap(label):
+        # Gtk 4 renamed set_line_wrap() to set_wrap().
+        if hasattr(label, "set_wrap"):
+            label.set_wrap(True)
+        elif hasattr(label, "set_line_wrap"):
+            label.set_line_wrap(True)
+
     title_label = Gtk.Label(label=title, xalign=0)
-    title_label.set_line_wrap(True)
+    set_wrap(title_label)
     add(title_label)
 
     path_label = Gtk.Label(label=target, xalign=0)
     path_label.set_selectable(True)
-    path_label.set_line_wrap(True)
+    set_wrap(path_label)
     add(path_label)
 
     fortune = fortune_text()
     if fortune:
         fortune_label = Gtk.Label(label=fortune, xalign=0)
-        fortune_label.set_line_wrap(True)
+        set_wrap(fortune_label)
         add(fortune_label)
 
     grid = Gtk.Grid(column_spacing=16, row_spacing=12)
@@ -156,8 +163,16 @@ def build_content(Gtk, target, title, preselected):
         buttons = {}
         leader = None
         for column, (key, text) in enumerate(choices, 1):
-            button = Gtk.RadioButton.new_with_label_from_widget(
-                leader, text)
+            if hasattr(Gtk, "RadioButton"):
+                # Gtk 3 radio buttons.
+                button = Gtk.RadioButton.new_with_label_from_widget(
+                    leader, text)
+            else:
+                # Gtk 4 removed Gtk.RadioButton: a check button
+                # joined to a group (set_group) renders as a radio.
+                button = Gtk.CheckButton(label=text)
+                if leader is not None:
+                    button.set_group(leader)
             if leader is None:
                 leader = button
             grid.attach(button, column, row, 1, 1)
@@ -182,17 +197,24 @@ def make_keyboard(Gdk, groups, last_group, finish):
     """Key handler shared by both Gtk versions. finish(token) ends
     the dialog with token in ok/cancel/delete/restore/replay."""
 
+    # Keysym constants (fallbacks are the standard X11 values).
+    key_return = getattr(Gdk, "KEY_Return", 0xFF0D)
+    key_kp_enter = getattr(Gdk, "KEY_KP_Enter", 0xFF8D)
+    key_escape = getattr(Gdk, "KEY_Escape", 0xFF1B)
+    key_minus = getattr(Gdk, "KEY_minus", 0x002D)
+    key_kp_subtract = getattr(Gdk, "KEY_KP_Subtract", 0xFFAD)
+
     def keyboard(window, event):
         # Gtk 3 exposes the .keyval field; Gtk 4 uses get_keyval().
         keyval = event.get_keyval() if hasattr(event, "get_keyval") \
             else event.keyval
-        if keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter):
+        if keyval in (key_return, key_kp_enter):
             finish("ok")
             return True
-        if keyval == Gdk.KEY_Escape:
+        if keyval == key_escape:
             finish("cancel")
             return True
-        if keyval in (Gdk.KEY_minus, Gdk.KEY_KP_Subtract):
+        if keyval in (key_minus, key_kp_subtract):
             groups[last_group[0]][""].set_active(True)
             return True
 

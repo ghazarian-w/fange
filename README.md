@@ -23,7 +23,7 @@
 - Bash 4+
 - Python 3.9+
 - [`mutagen`](https://mutagen.readthedocs.io/) (`python3 -m pip install -r requirements.txt`)
-- Python GTK 3 bindings (`python3-gi`, `gir1.2-gtk-3.0` on Debian/Ubuntu) — only for the `fange-quodlibet` dialog mode
+- Python GTK bindings (GTK 4 preferred, GTK 3 fallback) — only for the `fange-quodlibet` dialog mode: Debian/Ubuntu `python3-gi gir1.2-gtk-3.0`, Arch `python-gobject gtk4`
 
 ## Installation
 

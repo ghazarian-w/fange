@@ -61,17 +61,55 @@ def normalize_energy(value):
 
 
 def existing_keys(target):
-    """Radio keys for the target's current tags ('' when unset)."""
+    """Radio keys for the target's current tags ('' when unset).
+
+    Reads tags directly via fange_tagio when the lib/ layout
+    resolves, and falls back to `fange-tag get` (sibling binary,
+    then PATH) when it does not -- e.g. a manually copied
+    ~/bin install without a neighbouring lib/.
+    """
+    keys = ("FANGE_LEVEL", "FANGE_VOCAL_BOOL", "FANGE_ENERGY")
+    values = {}
+
     try:
         sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
         from fange_tagio import Tags
 
         tags = Tags(target)
-        level = tags.get("FANGE_LEVEL") or ""
-        vocal_bool = tags.get("FANGE_VOCAL_BOOL") or ""
-        energy = normalize_energy(tags.get("FANGE_ENERGY") or "")
+        for key in keys:
+            try:
+                values[key] = tags.get(key) or ""
+            except Exception:
+                pass
     except Exception:
-        return ("", "", "")
+        pass
+
+    if len(values) < len(keys):
+        candidates = []
+        sibling = Path(__file__).resolve().parent / "fange-tag"
+        if sibling.is_file() and sibling.stat().st_mode & 0o111:
+            candidates.append(str(sibling))
+        on_path = shutil.which("fange-tag")
+        if on_path and on_path not in candidates:
+            candidates.append(on_path)
+        for key in keys:
+            if key in values:
+                continue
+            for candidate in candidates:
+                try:
+                    result = subprocess.run(
+                        [candidate, "get", target, key],
+                        capture_output=True, text=True, timeout=5,
+                    )
+                except Exception:
+                    continue
+                if result.returncode == 0:
+                    values[key] = result.stdout.strip()
+                    break
+
+    level = values.get("FANGE_LEVEL", "")
+    vocal_bool = values.get("FANGE_VOCAL_BOOL", "")
+    energy = normalize_energy(values.get("FANGE_ENERGY", ""))
 
     vocal_key = {"true": "o", "false": "n"}.get(vocal_bool, "")
     energy_key = next(
@@ -181,6 +219,14 @@ def build_content(Gtk, target, title, preselected):
         buttons[chosen].set_active(True)
         groups.append(buttons)
 
+    # Keyboard cursor lands on the first existing value
+    # (Niveau, then Voix, then Energie) when there is one.
+    focus_button = None
+    for row, key in enumerate(preselected):
+        if key:
+            focus_button = groups[row][key]
+            break
+
     hint = Gtk.Label(
         label="Touches : 0–4 niveau · o/n voix · b/m/h énergie · "
               "d supprimer · r réécouter · l restaurer dernier · "
@@ -190,7 +236,7 @@ def build_content(Gtk, target, title, preselected):
     set_wrap(hint)
     add(hint)
 
-    return outer, groups, [0]
+    return outer, groups, [0], focus_button
 
 
 def make_key_processor(Gdk, groups, last_group, finish):
@@ -277,7 +323,7 @@ def run_gtk3(Gtk, Gdk, target, title, preselected):
     )
     dialog.set_default_response(Gtk.ResponseType.OK)
 
-    outer, groups, last_group = build_content(
+    outer, groups, last_group, focus_button = build_content(
         Gtk, target, title, preselected)
     dialog.get_content_area().add(outer)
 
@@ -294,6 +340,8 @@ def run_gtk3(Gtk, Gdk, target, title, preselected):
                       lambda token: dialog.response(responses[token])),
     )
     dialog.show_all()
+    if focus_button is not None:
+        focus_button.grab_focus()
     try:
         response = dialog.run()
     finally:
@@ -318,7 +366,7 @@ def run_gtk4(Gtk, Gdk, target, title, preselected):
     except Exception:
         pass
 
-    outer, groups, last_group = build_content(
+    outer, groups, last_group, focus_button = build_content(
         Gtk, target, title, preselected)
 
     result = [None]
@@ -378,6 +426,8 @@ def run_gtk4(Gtk, Gdk, target, title, preselected):
 
     window.connect("close-request", on_close)
     window.present()
+    if focus_button is not None:
+        focus_button.grab_focus()
     loop.run()
     return result[0] or "cancel", groups
 

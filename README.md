@@ -88,7 +88,9 @@ Environment variables take precedence over the config file. Key variables:
     *Voix* (`—`, Oui, Non), *Énergie* (`—`, Basse, Moyenne, Haute) —
     with single-key shortcuts (`0`–`4`, `o`/`n`, `b`/`m`/`h`, Enter to
     save, Esc to ignore) that move the visible radio buttons, plus
-    Supprimer / Restaurer dernier / Réécouter buttons. `—` means
+    Supprimer / Restaurer dernier / Réécouter buttons. Existing tag
+    values are preselected (keyboard focus lands on the first one).
+    `—` means
     "leave that metadata untouched". Saving with a level sorts the
     song (Voix/Énergie are written via `fange-tag` to
     `FANGE_VOCAL_BOOL`/`FANGE_ENERGY` first); saving with only

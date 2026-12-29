@@ -63,7 +63,7 @@ set -euo pipefail
 # current one; a song that started meanwhile is never skipped.
 #
 # Every sorted/deleted song bumps the sorted counter
-# and credits sorting time (legacy: addToTemp $scoreMus), which
+# and credits sorting time (legacy: timer add-seconds $scoreMus), which
 # the leisure-time counter reads.
 
 # ------------------------------------------------------------
@@ -390,22 +390,7 @@ log_action() {
 }
 
 credit_sorted_time() {
-    # Was: addToTemp $scoreMus in SharedFunctions. Sorting is not
-    # leisure time, but it earns leisure time: add the configured
-    # credit to the temp-time file the leisure counter reads.
-    local current=0
-    [[ -n $sorted_credit_seconds ]] || return 0
-    [[ $sorted_credit_seconds =~ ^[0-9]+$ ]] ||
-        die "Invalid FANGE_SORTED_CREDIT_SECONDS: $sorted_credit_seconds"
-    (( sorted_credit_seconds == 0 )) && return 0
-    [[ -n $sorted_time_file ]] || return 0
-
-    mkdir -p -- "$(dirname -- "$sorted_time_file")"
-    if [[ -f $sorted_time_file ]]; then
-        current=$(cat -- "$sorted_time_file")
-        [[ $current =~ ^[0-9]+$ ]] || current=0
-    fi
-    printf '%d\n' $(( current + sorted_credit_seconds )) > "$sorted_time_file"
+    timer add-seconds $scoreMus
 }
 
 bump_sorted_count() {

@@ -59,7 +59,7 @@ Ensure `~/.local/bin` (or your chosen `$PREFIX/bin`) is on your `PATH`.
 | `fange-migrate-tags` | Fast parallel migration of embedded `MYLIB_*` tags to `FANGE_*` (`--jobs`, `--dry-run`/`--apply`, `--delete-old`) |
 | `fange-repair` | Repair and reconcile library metadata issues |
 | `fange-sanitize` | Strip `FANGE_*` metadata from disposable copies of music files |
-| `fange-sort` | Player-independent front-end (Quod Libet + Audacious, one shortcut set): rate/favourite/delete the playing song and advance (replaces the legacy Audacious script) |
+| `fange-sort` | Player-independent front-end (Quod Libet + Audacious, one shortcut set): rate/delete the playing song and advance (replaces the legacy Audacious script) |
 | `fange-quodlibet` | Compatibility shim forcing the Quod Libet backend of `fange-sort` (keeps existing plugins/xbindkeys entries working) |
 | `fange-dialog` | GTK rating dialog used by `fange-sort` dialog mode (Niveau/Voix/Énergie radio groups; usually not run directly) |
 
@@ -71,7 +71,7 @@ Paths are never hardcoded. Set them in `~/.config/fange/config` (see
 `config/fange.conf.example`), via the environment, or via CLI arguments.
 Environment variables take precedence over the config file. Key variables:
 `FANGE_PLAYLIST_DIR`, `FANGE_MUSIC_DIR`, `FANGE_BACKUP_DIR`,
-`FANGE_STATE_DIR`, `FANGE_FAVORITES_PLAYLIST`, `FANGE_MIN_PLAY_SECONDS`,
+`FANGE_STATE_DIR`, `FANGE_MIN_PLAY_SECONDS`,
 `FANGE_SORTED_CREDIT_SECONDS`, `FANGE_SORTED_TIME_FILE`.
 
 ## Player front-ends
@@ -126,7 +126,7 @@ Environment variables take precedence over the config file. Key variables:
       new-song event fires at all. (The *toward the end of a song*
       field also works with `--target "%f"`; no reverse happens then,
       and `file://` URIs returned by Audacious are normalized.)
-  - *Hotkey mode* (`-0`…`-4`, `-F`, `-D`, `-K`, `-C`): applies at any
+  - *Hotkey mode* (`-0`…`-4`, `-D`): applies at any
     moment to the currently playing song, so the guard **does**
     apply — actions are ignored until a song has played
     `FANGE_MIN_PLAY_SECONDS` (default 5), so a shortcut pressed just

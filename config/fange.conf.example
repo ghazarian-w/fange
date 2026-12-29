@@ -28,9 +28,6 @@
 # State directory for log / sorted counter / Last.log / Currentlyplaying.txt
 # FANGE_STATE_DIR="$HOME/.local/state/fange"
 #
-# Favourites M3U used by -F instead of an Audacious playlist number
-# FANGE_FAVORITES_PLAYLIST="$HOME/Music/playlists/Favorites.m3u"
-#
 # Hotkey mode only: ignore actions until a song has played this long.
 # (Dialog/song-end mode has no guard: the song has been heard in full.)
 # FANGE_MIN_PLAY_SECONDS="5"

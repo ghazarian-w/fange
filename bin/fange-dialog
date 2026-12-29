@@ -193,9 +193,10 @@ def build_content(Gtk, target, title, preselected):
     return outer, groups, [0]
 
 
-def make_keyboard(Gdk, groups, last_group, finish):
-    """Key handler shared by both Gtk versions. finish(token) ends
-    the dialog with token in ok/cancel/delete/restore/replay."""
+def make_key_processor(Gdk, groups, last_group, finish):
+    """Returns process(keyval) -> bool (True = key handled).
+    finish(token) ends the dialog with token in
+    ok/cancel/delete/restore/replay."""
 
     # Keysym constants (fallbacks are the standard X11 values).
     key_return = getattr(Gdk, "KEY_Return", 0xFF0D)
@@ -204,10 +205,7 @@ def make_keyboard(Gdk, groups, last_group, finish):
     key_minus = getattr(Gdk, "KEY_minus", 0x002D)
     key_kp_subtract = getattr(Gdk, "KEY_KP_Subtract", 0xFFAD)
 
-    def keyboard(window, event):
-        # Gtk 3 exposes the .keyval field; Gtk 4 uses get_keyval().
-        keyval = event.get_keyval() if hasattr(event, "get_keyval") \
-            else event.keyval
+    def process(keyval):
         if keyval in (key_return, key_kp_enter):
             finish("ok")
             return True
@@ -239,6 +237,19 @@ def make_keyboard(Gdk, groups, last_group, finish):
                 last_group[0] = index
                 return True
         return False
+
+    return process
+
+
+def make_keyboard(Gdk, groups, last_group, finish):
+    """Gtk 3 adapter: window key-press-event signal -> keyval."""
+    process = make_key_processor(Gdk, groups, last_group, finish)
+
+    def keyboard(window, event):
+        # Gtk 3 exposes the .keyval field; Gtk 4 uses get_keyval().
+        keyval = event.get_keyval() if hasattr(event, "get_keyval") \
+            else event.keyval
+        return process(keyval)
 
     return keyboard
 
@@ -344,10 +355,20 @@ def run_gtk4(Gtk, Gdk, target, title, preselected):
         pass
 
     window.set_child(outer)
-    window.connect(
-        "key-press-event",
-        make_keyboard(Gdk, groups, last_group, finish),
+
+    # Gtk 4 removed the key-press-event signal from widgets; key
+    # handling lives on Gtk.EventControllerKey ("key-pressed"
+    # signal: controller, keyval, keycode, state -> bool handled).
+    # Capture phase so Enter/Esc/shortcuts win over whatever
+    # widget currently has focus.
+    key_controller = Gtk.EventControllerKey()
+    key_controller.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+    process_key = make_key_processor(Gdk, groups, last_group, finish)
+    key_controller.connect(
+        "key-pressed",
+        lambda _controller, keyval, _keycode, _state: process_key(keyval),
     )
+    window.add_controller(key_controller)
 
     def on_close(_window):
         if result[0] is None:

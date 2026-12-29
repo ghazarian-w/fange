@@ -1,0 +1,302 @@
+#!/usr/bin/env python3
+import argparse
+import os
+import stat
+import sys
+import tempfile
+import time
+
+from collections import Counter
+from contextlib import nullcontext
+from multiprocessing import get_context
+from pathlib import Path
+
+script = Path(__file__).resolve()
+sys.path.insert(0, str(script.parent.parent / "lib"))
+
+from mutagen import File
+from mutagen.flac import FLAC
+from mutagen.id3 import TXXX
+from mutagen.mp3 import MP3
+from mutagen.mp4 import MP4, MP4FreeForm
+from mutagen.oggopus import OggOpus
+from mutagen.oggvorbis import OggVorbis
+
+from fange_config import get_config
+from fange_tagio import EXTENSIONS
+
+OLD_PREFIX = "MYLIB_"
+NEW_PREFIX = "FANGE_"
+
+
+def _read_mylib_and_fange(path: Path):
+    """Return (audio, kind, old_tags, new_tags) using native mutagen keys."""
+    audio = File(str(path))
+    if audio is None:
+        raise ValueError("Unsupported or unrecognized audio file")
+
+    if isinstance(audio, MP3):
+        tags = audio.tags or {}
+        old_tags = {}
+        new_tags = {}
+        for frame_key, frame in tags.items():
+            if not isinstance(frame, TXXX):
+                continue
+            desc = (frame.desc or "").upper()
+            val = frame.text[0] if frame.text else ""
+            if desc.startswith(OLD_PREFIX):
+                old_tags[desc] = str(val)
+            elif desc.startswith(NEW_PREFIX):
+                new_tags[desc] = str(val)
+        return audio, "mp3", old_tags, new_tags
+
+    if isinstance(audio, MP4):
+        tags = audio.tags or {}
+        mp4_prefix = "----:com.apple.iTunes:"
+        old_tags = {}
+        new_tags = {}
+        for raw_key, values in tags.items():
+            if not raw_key.startswith(mp4_prefix):
+                continue
+            key = raw_key[len(mp4_prefix):].upper()
+            val = bytes(values[0]).decode("utf-8") if values else ""
+            if key.startswith(OLD_PREFIX):
+                old_tags[key] = val
+            elif key.startswith(NEW_PREFIX):
+                new_tags[key] = val
+        return audio, "mp4", old_tags, new_tags
+
+    if isinstance(audio, (FLAC, OggVorbis, OggOpus)):
+        tags = audio.tags or {}
+        old_tags = {}
+        new_tags = {}
+        for raw_key, values in tags.items():
+            key = raw_key.upper()
+            val = str(values[0]) if values else ""
+            if key.startswith(OLD_PREFIX):
+                old_tags[key] = val
+            elif key.startswith(NEW_PREFIX):
+                new_tags[key] = val
+        return audio, "vorbis", old_tags, new_tags
+
+    raise ValueError(f"Unsupported container type: {type(audio).__name__}")
+
+
+def _write_atomic(audio, path: Path, kind: str, to_set: dict[str, str], to_delete: list[str]):
+    if kind == "mp3":
+        if audio.tags is None:
+            audio.add_tags()
+        for k, v in to_set.items():
+            audio.tags.delall(f"TXXX:{k}")
+            audio.tags.add(TXXX(encoding=3, desc=k, text=[v]))
+        for k in to_delete:
+            audio.tags.delall(f"TXXX:{k}")
+    elif kind == "mp4":
+        if audio.tags is None:
+            audio.add_tags()
+        mp4_prefix = "----:com.apple.iTunes:"
+        for k, v in to_set.items():
+            audio.tags[f"{mp4_prefix}{k}"] = [MP4FreeForm(v.encode("utf-8"))]
+        for k in to_delete:
+            audio.tags.pop(f"{mp4_prefix}{k}", None)
+    elif kind == "vorbis":
+        if audio.tags is None:
+            audio.add_tags()
+        for k, v in to_set.items():
+            audio.tags[k.lower()] = [v]
+        for k in to_delete:
+            for existing in list(audio.tags.keys()):
+                if existing.upper() == k:
+                    del audio.tags[existing]
+
+    parent = path.parent
+    original_stat = os.stat(path)
+    fd, tmp_name = tempfile.mkstemp(prefix=".fange-migrate-", suffix=path.suffix, dir=parent)
+    tmp_path = Path(tmp_name)
+    try:
+        with open(path, "rb") as src, os.fdopen(fd, "wb") as dst:
+            while chunk := src.read(1024 * 1024):
+                dst.write(chunk)
+        os.chmod(tmp_path, stat.S_IMODE(original_stat.st_mode))
+        tmp_audio = File(str(tmp_path))
+        if kind == "mp3":
+            if tmp_audio.tags is None:
+                tmp_audio.add_tags()
+            for k, v in to_set.items():
+                tmp_audio.tags.delall(f"TXXX:{k}")
+                tmp_audio.tags.add(TXXX(encoding=3, desc=k, text=[v]))
+            for k in to_delete:
+                tmp_audio.tags.delall(f"TXXX:{k}")
+        elif kind == "mp4":
+            if tmp_audio.tags is None:
+                tmp_audio.add_tags()
+            mp4_prefix = "----:com.apple.iTunes:"
+            for k, v in to_set.items():
+                tmp_audio.tags[f"{mp4_prefix}{k}"] = [MP4FreeForm(v.encode("utf-8"))]
+            for k in to_delete:
+                tmp_audio.tags.pop(f"{mp4_prefix}{k}", None)
+        elif kind == "vorbis":
+            if tmp_audio.tags is None:
+                tmp_audio.add_tags()
+            for k, v in to_set.items():
+                tmp_audio.tags[k.lower()] = [v]
+            for k in to_delete:
+                for existing in list(tmp_audio.tags.keys()):
+                    if existing.upper() == k:
+                        del tmp_audio.tags[existing]
+        tmp_audio.save()
+        os.replace(tmp_path, path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _init_worker(apply: bool, delete_old: bool, overwrite: bool):
+    global _APPLY, _DELETE_OLD, _OVERWRITE
+    _APPLY = apply
+    _DELETE_OLD = delete_old
+    _OVERWRITE = overwrite
+
+
+def _process_file(path_str: str):
+    path = Path(path_str)
+    try:
+        audio, kind, old_tags, new_tags = _read_mylib_and_fange(path)
+    except Exception as exc:
+        return ("error", path_str, str(exc))
+
+    if not old_tags:
+        return ("skipped", path_str, "")
+
+    to_set = {}
+    to_delete = []
+    conflicts = 0
+
+    for old_key, old_val in old_tags.items():
+        new_key = NEW_PREFIX + old_key[len(OLD_PREFIX):]
+        if new_key in new_tags:
+            if new_tags[new_key] == old_val:
+                if _DELETE_OLD:
+                    to_delete.append(old_key)
+                continue
+            if not _OVERWRITE:
+                conflicts += 1
+                continue
+        to_set[new_key] = old_val
+        if _DELETE_OLD:
+            to_delete.append(old_key)
+
+    if not to_set and not to_delete:
+        if conflicts:
+            return ("conflict", path_str, f"{conflicts} conflicting tag(s)")
+        return ("skipped", path_str, "")
+
+    if _APPLY:
+        try:
+            _write_atomic(audio, path, kind, to_set, to_delete)
+        except Exception as exc:
+            return ("error", path_str, str(exc))
+
+    status = "migrated_with_conflicts" if conflicts else "migrated"
+    detail = f"set={len(to_set)} del={len(to_delete)}"
+    if conflicts:
+        detail += f" conflicts={conflicts}"
+    return (status, path_str, detail)
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        prog="fange-migrate-tags",
+        description="Parallel migration of embedded MYLIB_* tags to FANGE_* tags.",
+        allow_abbrev=False,
+    )
+    default_dir = get_config("FANGE_MUSIC_DIR")
+    parser.add_argument(
+        "directory",
+        nargs="?" if default_dir else None,
+        type=Path,
+        default=Path(default_dir).expanduser() if default_dir else None,
+        help="Music library directory to scan (or set FANGE_MUSIC_DIR)",
+    )
+    parser.add_argument(
+        "--apply",
+        action="store_true",
+        help="Write changes (default is dry-run)",
+    )
+    parser.add_argument(
+        "--delete-old",
+        action="store_true",
+        help="Remove MYLIB_* tags after migrating to FANGE_*",
+    )
+    parser.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="Overwrite existing FANGE_* tags when values differ from MYLIB_*",
+    )
+    parser.add_argument(
+        "--jobs",
+        type=int,
+        default=min(12, os.cpu_count() or 4),
+        help="Number of parallel worker processes (default: min(12, CPU count))",
+    )
+    args = parser.parse_args()
+
+    if args.directory is None or not args.directory.is_dir():
+        parser.error("directory must be an existing directory")
+    if args.jobs < 1:
+        parser.error("--jobs must be >= 1")
+
+    start = time.monotonic()
+    root = args.directory.resolve()
+    files = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
+        for name in sorted(filenames):
+            if name.startswith((".fange-", ".mylib-")):
+                continue
+            p = Path(dirpath) / name
+            if p.is_symlink() or p.suffix.lower() not in EXTENSIONS:
+                continue
+            files.append(str(p))
+
+    mode_label = "APPLY" if args.apply else "DRY-RUN"
+    print(f"fange-migrate-tags [{mode_label}]: scanning {len(files)} file(s) with {args.jobs} worker(s)")
+
+    counts = Counter()
+    ctx = get_context("fork") if hasattr(os, "fork") else get_context("spawn")
+    pool_cm = (
+        ctx.Pool(
+            processes=args.jobs,
+            initializer=_init_worker,
+            initargs=(args.apply, args.delete_old, args.overwrite),
+        )
+        if args.jobs > 1 and len(files) > 1
+        else nullcontext(None)
+    )
+
+    with pool_cm as pool:
+        if pool is None:
+            _init_worker(args.apply, args.delete_old, args.overwrite)
+            results = map(_process_file, files)
+        else:
+            results = pool.imap_unordered(_process_file, files, chunksize=32)
+
+        for status, path_str, detail in results:
+            counts[status] += 1
+            if status in ("error", "conflict", "migrated_with_conflicts"):
+                print(f"[{status.upper()}] {path_str}: {detail}", file=sys.stderr)
+
+    elapsed = time.monotonic() - start
+    print(f"\nDone in {elapsed:.2f}s")
+    print(f"  scanned:  {len(files)}")
+    print(f"  migrated: {counts['migrated'] + counts['migrated_with_conflicts']}")
+    print(f"  skipped:  {counts['skipped']}")
+    print(f"  conflict: {counts['conflict'] + counts['migrated_with_conflicts']}")
+    print(f"  errors:   {counts['error']}")
+
+    if counts["error"] or counts["conflict"]:
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

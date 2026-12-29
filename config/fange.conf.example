@@ -1,0 +1,36 @@
+# Fange configuration file
+# Copy to ~/.config/fange/config (or point FANGE_CONFIG at another file).
+# All values can also be set as environment variables or overridden via CLI flags.
+
+# Default directory containing M3U playlists (used by fange-rate, fange-rebuild, fange-migrate)
+# FANGE_PLAYLIST_DIR="$HOME/Music/playlists"
+
+# Default music library directory (used by fange-repair)
+# FANGE_MUSIC_DIR="$HOME/Music"
+
+# Default backup directory for destructive operations (used by fange-repair)
+# FANGE_BACKUP_DIR="$HOME/.local/share/fange/backups"
+
+# Colon-separated legacy/remote path prefixes to strip when matching CSV entries
+# (used by fange-enrich and fange-repair)
+# FANGE_OLD_ROOTS="/mnt/old-server/Music/:/media/archive/Music/"
+
+# Colon-separated CSV files to update during fange-repair
+# FANGE_CSV_FILES="$HOME/results.csv:$HOME/review.csv"
+
+# --- Quod Libet integration (fange-quodlibet) ---
+# State directory for log / sorted counter / Last.log / Currentlyplaying.txt
+# FANGE_STATE_DIR="$HOME/.local/state/fange"
+#
+# Favourites M3U used by -F instead of an Audacious playlist number
+# FANGE_FAVORITES_PLAYLIST="$HOME/Music/playlists/Favorites.m3u"
+#
+# Hotkey mode only: ignore actions until a song has played this long.
+# (Dialog/song-end mode has no guard: the song has been heard in full.)
+# FANGE_MIN_PLAY_SECONDS="5"
+#
+# Leisure-time interlock: seconds credited per sorted song (legacy
+# $scoreMus) into the temp-time file your leisure counter reads
+# (legacy $tempCount). Leave unset/empty to disable the time credit.
+# FANGE_SORTED_CREDIT_SECONDS="..."
+# FANGE_SORTED_TIME_FILE="$HOME/.local/state/fange/tempCount.txt"

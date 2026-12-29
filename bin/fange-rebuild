@@ -3,12 +3,12 @@
 set -euo pipefail
 
 die() {
-    printf 'mylib-rebuild: %s\n' "$*" >&2
+    printf 'fange-rebuild: %s\n' "$*" >&2
     exit 2
 }
 
 usage='Usage:
-  mylib-rebuild MUSIC_DIRECTORY [PLAYLIST_DIRECTORY]
+  fange-rebuild MUSIC_DIRECTORY [PLAYLIST_DIRECTORY]
                 [--jobs N]
                 [--list NAME CONDITION ...] ...'
 
@@ -33,17 +33,17 @@ if (( $# )) && [[ $1 != -* ]]; then
     out=$1
     shift
 
-elif [[ -n ${RFo:-} ]]; then
-
-    out=$RFo
-
 else
 
-    out=$(
-        set +u
-        source "$HOME/bin/SharedFunctions" >/dev/null || exit 1
-        printf '%s' "${RFo:-}"
-    ) || die "Cannot load SharedFunctions"
+    config_file="${FANGE_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/fange/config}"
+    if [[ -r $config_file ]]; then
+        # shellcheck disable=SC1090
+        source "$config_file" || die "Cannot load config: $config_file"
+    fi
+
+    out="${FANGE_PLAYLIST_DIR:-${RFo:-}}"
+    [[ -n $out ]] ||
+        die "Playlist directory not specified. Pass PLAYLIST_DIRECTORY or set FANGE_PLAYLIST_DIR."
 
 fi
 
@@ -55,11 +55,11 @@ out=$(realpath -e -- "$out")
 # Lock and temporary workspace
 # ------------------------------------------------------------
 
-exec 8>>"$out/.mylib-playlists.lock"
+exec 8>>"$out/.fange-playlists.lock"
 
 flock -n 8 || die "Another playlist operation is running"
 
-work=$(mktemp -d -- "$out/.mylib-build.XXXXXXXX")
+work=$(mktemp -d -- "$out/.fange-build.XXXXXXXX")
 
 trap 'rm -rf -- "$work"' EXIT
 
@@ -70,7 +70,7 @@ trap 'rm -rf -- "$work"' EXIT
 echo "Building filesystem inventory..."
 
 find "$root" -type f \
-    ! -name '.mylib-tag.*' \
+    ! -name '.fange-tag.*' \
     -print0 > "$work/inventory" ||
     die "Filesystem traversal failed"
 
@@ -109,7 +109,7 @@ from mutagen.oggopus import OggOpus
 work = Path(sys.argv[1])
 
 parser = argparse.ArgumentParser(
-    prog="mylib-rebuild",
+    prog="fange-rebuild",
     allow_abbrev=False,
     add_help=False
 )
@@ -146,7 +146,7 @@ INVENTORY_ONLY = (
     ".wav", ".aif", ".aiff", ".ape", ".wv", ".aac", ".wma"
 )
 
-LEVEL = "MYLIB_LEVEL"
+LEVEL = "FANGE_LEVEL"
 
 fields = {LEVEL}
 
@@ -161,7 +161,7 @@ custom = {}
 
 from datetime import date
 
-KEY = r"MYLIB_[A-Z][A-Z0-9_]*"
+KEY = r"FANGE_[A-Z][A-Z0-9_]*"
 
 comparisons = {
     "=":  operator.eq,
@@ -379,7 +379,7 @@ def read_tags(path):
 
         for key in tags.keys():
             if key != canonical and key.casefold() == canonical.casefold():
-                raise ValueError("Noncanonical MYLIB_LEVEL field")
+                raise ValueError("Noncanonical FANGE_LEVEL field")
 
     for key in fields:
 

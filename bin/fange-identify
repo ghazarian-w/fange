@@ -4,12 +4,12 @@ set -euo pipefail
 export LC_ALL=C
 
 die() {
-    printf 'mylib-identify: %s\n' "$*" >&2
+    printf 'fange-identify: %s\n' "$*" >&2
     exit 1
 }
 
 usage() {
-    echo "Usage: mylib-identify [--dry-run|--apply] DIRECTORY"
+    echo "Usage: fange-identify [--dry-run|--apply] DIRECTORY"
 }
 
 # ------------------------------------------------------------
@@ -36,7 +36,7 @@ root=$1
 
 [[ $root == /* ]] || root="$PWD/$root"
 
-tag="$(dirname -- "${BASH_SOURCE[0]}")/mylib-tag"
+tag="$(dirname -- "${BASH_SOURCE[0]}")/fange-tag"
 
 [[ -x $tag ]] || die "Cannot execute: $tag"
 
@@ -84,7 +84,7 @@ trap 'rm -f -- "$manifest"' EXIT
 echo "Building inventory..."
 
 find -H "$root" -type f \
-    ! -name '.mylib-tag.*' \
+    ! -name '.fange-tag.*' \
     -print0 > "$manifest" ||
     die "Directory traversal failed"
 
@@ -115,7 +115,7 @@ while IFS= read -r -d '' file; do
         continue
     fi
 
-    if id=$("$tag" get "$file" MYLIB_ID); then
+    if id=$("$tag" get "$file" FANGE_ID); then
 
         if [[ ! $id =~ $uuid_pattern ]]; then
 
@@ -223,10 +223,10 @@ for i in "${!pending[@]}"; do
 
     done
 
-    # mylib-tag already performs write verification and
+    # fange-tag already performs write verification and
     # protects existing identifiers against replacement.
 
-    if ! "$tag" set "$file" MYLIB_ID "$id"; then
+    if ! "$tag" set "$file" FANGE_ID "$id"; then
 
         die "Assignment failed after $assigned successes: $file"
 

@@ -25,7 +25,7 @@ EXTENSIONS = {
 
 LEVELS = {"0", "1", "2", "3", "4"}
 
-KEY = re.compile(r"MYLIB_[A-Z][A-Z0-9_]*")
+KEY = re.compile(r"FANGE_[A-Z][A-Z0-9_]*")
 
 NUMBER = re.compile(
     r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[Ee][+-]?[0-9]+)?"
@@ -48,12 +48,12 @@ def validate(key, value):
     if not value or any(c in value for c in "\r\n\0"):
         raise ValueError(f"Invalid empty or multiline value: {key}")
 
-    if key == "MYLIB_LEVEL":
+    if key == "FANGE_LEVEL":
 
         if value not in LEVELS:
             raise ValueError("Level must be between 0 and 4")
 
-    elif key == "MYLIB_ID":
+    elif key == "FANGE_ID":
 
         identifier = uuid.UUID(value)
 
@@ -70,7 +70,7 @@ def validate(key, value):
         if not NUMBER.fullmatch(value) or not math.isfinite(float(value)):
             raise ValueError(f"Invalid numerical score: {value}")
 
-    elif key == "MYLIB_EVALUATED_DATE":
+    elif key == "FANGE_EVALUATED_DATE":
 
         if date.fromisoformat(value).isoformat() != value:
             raise ValueError("Expected YYYY-MM-DD")
@@ -243,7 +243,7 @@ def update(path, request, dry_run=False):
             if previous == value:
                 continue
 
-            if key == "MYLIB_ID" and previous is not None:
+            if key == "FANGE_ID" and previous is not None:
                 raise ValueError("Refusing to replace or remove UUID")
 
             changes[key] = value
@@ -266,7 +266,7 @@ def update(path, request, dry_run=False):
 
         fd, temporary = tempfile.mkstemp(
             dir=path.parent,
-            prefix=".mylib-tag.",
+            prefix=".fange-tag.",
             suffix=path.suffix
         )
 

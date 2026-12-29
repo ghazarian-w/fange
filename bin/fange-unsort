@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 
 [[ $# == 1 && -f $1 && -r $1 ]] || {
-    echo "Usage: mylib-unsort PLAYLIST.m3u" >&2
+    echo "Usage: fange-unsort PLAYLIST.m3u" >&2
     exit 2
 }
 
 directory=$(dirname -- "$1")
+script=$(realpath -e -- "${BASH_SOURCE[0]}")
+tag="${script%/*}/fange-tag"
 errors=0
 
 while IFS= read -r song || [[ -n $song ]]; do
@@ -18,7 +20,7 @@ while IFS= read -r song || [[ -n $song ]]; do
     # Support relative and absolute filepaths.
     [[ $song == /* ]] || song="$directory/$song"
 
-    "$HOME/bin/mylib-tag" unset "$song" MYLIB_LEVEL ||
+    "$tag" unset "$song" FANGE_LEVEL ||
         ((++errors))
 
 done < "$1"

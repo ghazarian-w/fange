@@ -1,12 +1,4 @@
-#!/usr/bin/env bash
-
-set -euo pipefail
-
-script=$(realpath -e -- "${BASH_SOURCE[0]}")
-library=${script%/*}
-
-exec python3 -X utf8 - "$library" "$@" <<'PYTHON'
-
+#!/usr/bin/env python3
 import argparse
 import csv
 import os
@@ -17,19 +9,17 @@ from datetime import date
 from pathlib import Path
 from typing import NamedTuple
 
-sys.path.insert(0, sys.argv.pop(1))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
 
-from mylib_tagio import EXTENSIONS, validate, update
+from fange_tagio import EXTENSIONS, validate, update
+from fange_config import get_config_list
 
 
 # ------------------------------------------------------------
 # Configuration
 # ------------------------------------------------------------
 
-OLD_ROOTS = (
-    "/home/storage/WARES/Level_0/",
-    "/home/storage/WARES/NewMusic/Group XIV/"
-)
+OLD_ROOTS = get_config_list("FANGE_OLD_ROOTS")
 
 BOOLEAN = {
     "vocal": "true",
@@ -42,7 +32,7 @@ BOOLEAN = {
 # ------------------------------------------------------------
 
 parser = argparse.ArgumentParser(
-    prog="mylib-enrich",
+    prog="fange-enrich",
     allow_abbrev=False
 )
 
@@ -75,7 +65,7 @@ if args.stamp_rated is None and not args.voices:
 
 if args.stamp_rated is not None:
     try:
-        validate("MYLIB_EVALUATED_DATE", args.stamp_rated)
+        validate("FANGE_EVALUATED_DATE", args.stamp_rated)
     except ValueError as error:
         parser.error(str(error))
 
@@ -178,8 +168,8 @@ def read_results(filename, source):
                 mean = row[mean_key].strip()
                 p90 = row[p90_key].strip()
 
-                validate("MYLIB_VOCAL_SCORE", mean)
-                validate("MYLIB_VOCAL_P90_SCORE", p90)
+                validate("FANGE_VOCAL_SCORE", mean)
+                validate("FANGE_VOCAL_P90_SCORE", p90)
 
                 record = Voice(
                     row["path"],
@@ -274,31 +264,31 @@ def desired_tags(get, voice):
 
     if args.stamp_rated is not None:
 
-        level = get("MYLIB_LEVEL")
+        level = get("FANGE_LEVEL")
 
         if level is not None:
 
-            validate("MYLIB_LEVEL", level)
+            validate("FANGE_LEVEL", level)
 
-            changes["MYLIB_EVALUATED_DATE"] = args.stamp_rated
+            changes["FANGE_EVALUATED_DATE"] = args.stamp_rated
 
     # Automatic analysis is independent of musical evaluation.
 
     if voice is not None:
 
-        changes["MYLIB_VOCAL_SCORE"] = voice.mean
-        changes["MYLIB_VOCAL_P90_SCORE"] = voice.p90
-        changes["MYLIB_VOCAL_SOURCE"] = voice.source
-        changes["MYLIB_VOCAL_AUTO_CLASS"] = voice.classification
+        changes["FANGE_VOCAL_SCORE"] = voice.mean
+        changes["FANGE_VOCAL_P90_SCORE"] = voice.p90
+        changes["FANGE_VOCAL_SOURCE"] = voice.source
+        changes["FANGE_VOCAL_AUTO_CLASS"] = voice.classification
 
         # Initialize definitive classifications, but never
         # overwrite an existing personal decision.
 
         if voice.classification in BOOLEAN:
 
-            if get("MYLIB_VOCAL_BOOL") is None:
+            if get("FANGE_VOCAL_BOOL") is None:
 
-                changes["MYLIB_VOCAL_BOOL"] = BOOLEAN[
+                changes["FANGE_VOCAL_BOOL"] = BOOLEAN[
                     voice.classification
                 ]
 
@@ -320,7 +310,7 @@ for directory, _, filenames in os.walk(root, onerror=problem):
 
     for filename in filenames:
 
-        if filename.startswith(".mylib-tag."):
+        if filename.startswith(".fange-tag."):
             continue
 
         path = Path(directory) / filename

@@ -34,6 +34,8 @@ Ratings live in the files themselves (`FANGE_*` metadata tags), playlists are re
 - Python 3.9+
 - [`mutagen`](https://mutagen.readthedocs.io/) (`python3 -m pip install -r requirements.txt`)
 - Python GTK bindings (GTK 4 preferred, GTK 3 fallback) — only for the `fange-sort` dialog mode: Debian/Ubuntu `python3-gi gir1.2-gtk-3.0`, Arch `python-gobject gtk4`
+- `notify-send` (Debian/Ubuntu `libnotify-bin`, Arch `libnotify`) and `gio` (Debian/Ubuntu `libglib2.0-bin`, Arch `glib2`) for `fange-sort`
+- Optional, for `fange-essentia` only: Python 3.12 (known to work) with `venv` support (Debian/Ubuntu `python3-venv`), and roughly 300 MB for the Essentia/TensorFlow build; see the Manual, §5.8b
 
 ## Installation
 

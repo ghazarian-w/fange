@@ -2,7 +2,8 @@
 """Fange GTK rating dialog.
 
 Standalone prompt used by fange-sort's dialog (song-end) mode.
-Multiple independent radio groups (Niveau / Voix / Energie) with
+Multiple independent radio groups (Niveau / Voix / Énergie /
+Ambiance) with
 single-character keyboard shortcuts that also move the visible
 radio buttons, mouse support, and buttons for the legacy special
 actions (delete / restore-last / replay).
@@ -12,7 +13,8 @@ are pinned explicitly before import: mixing namespaces (e.g. an
 already-loaded Gdk 4.0 with a Gtk 3.0 request) is a hard error.
 
 Output contract (stdout, exactly one line on success):
-    save:<level>|<vocal>|<energy>   e.g. save:3|true|low
+    save:<level>|<vocal>|<energy>|<mood>
+                                    e.g. save:3|true|low|party
                                     empty field = leave untouched
     delete                         trash the target song
     restore                        re-enqueue the last sorted song
@@ -24,6 +26,7 @@ Machine values:
     level   "" or 0..4                -> FANGE_LEVEL
     vocal   "" or true/false          -> FANGE_VOCAL_BOOL
     energy  "" or low/medium/high     -> FANGE_ENERGY
+    mood    "" or a mood word         -> FANGE_MOOD
 """
 
 import argparse
@@ -32,6 +35,15 @@ import subprocess
 import sys
 from pathlib import Path
 
+# Manual mood labels for the Ambiance group: the five moods the
+# automatic classifiers measure, plus battle/goofy/imposing,
+# which exist only as manual labels. Keys are the mood words
+# themselves (multi-character), so the single-character
+# shortcut handler never fires for this group -- mouse and
+# arrow keys only, by design.
+MOOD_VALUES = ("happy", "sad", "aggressive", "relaxed", "party",
+               "battle", "goofy", "imposing")
+
 # (key, label) choices per group; "" is the "leave untouched" choice.
 GROUPS = [
     ("Niveau", [("", "—"), ("0", "0"), ("1", "1"), ("2", "2"),
@@ -39,6 +51,8 @@ GROUPS = [
     ("Voix", [("", "—"), ("o", "Oui"), ("n", "Non")]),
     ("Énergie", [("", "—"), ("b", "Basse"), ("m", "Moyenne"),
                  ("h", "Haute")]),
+    ("Ambiance", [("", "—")] + [(mood, mood.capitalize())
+                                for mood in MOOD_VALUES]),
 ]
 
 VOCAL_BY_KEY = {"o": "true", "n": "false"}
@@ -68,7 +82,8 @@ def existing_keys(target):
     then PATH) when it does not -- e.g. a manually copied
     ~/bin install without a neighbouring lib/.
     """
-    keys = ("FANGE_LEVEL", "FANGE_VOCAL_BOOL", "FANGE_ENERGY")
+    keys = ("FANGE_LEVEL", "FANGE_VOCAL_BOOL", "FANGE_ENERGY",
+            "FANGE_MOOD")
     values = {}
 
     try:
@@ -115,15 +130,18 @@ def existing_keys(target):
     energy_key = next(
         (key for key, val in ENERGY_BY_KEY.items() if val == energy), ""
     )
+    mood = values.get("FANGE_MOOD", "")
+    mood_key = mood if mood in MOOD_VALUES else ""
     return (level if level in {"0", "1", "2", "3", "4"} else "",
-            vocal_key, energy_key)
+            vocal_key, energy_key, mood_key)
 
 
-def save_output(level_key, vocal_key, energy_key):
-    return "save:{}|{}|{}".format(
+def save_output(level_key, vocal_key, energy_key, mood_key):
+    return "save:{}|{}|{}|{}".format(
         level_key,
         VOCAL_BY_KEY.get(vocal_key, ""),
         ENERGY_BY_KEY.get(energy_key, ""),
+        mood_key if mood_key in MOOD_VALUES else "",
     )
 
 
@@ -219,16 +237,14 @@ def build_content(Gtk, target, title, preselected):
         buttons[chosen].set_active(True)
         groups.append(buttons)
 
-    # Keyboard cursor lands on the first existing value
-    # (Niveau, then Voix, then Energie) when there is one.
-    focus_button = None
-    for row, key in enumerate(preselected):
-        if key:
-            focus_button = groups[row][key]
-            break
+    # Keyboard focus always starts on Niveau -- the foremost
+    # decision -- so the arrow keys adjust that group first,
+    # whatever values the other groups already hold.
+    focus_button = groups[0].get(preselected[0], groups[0][""])
 
     hint = Gtk.Label(
         label="Touches : 0–4 niveau · o/n voix · b/m/h énergie · "
+              "ambiance souris/flèches · "
               "d supprimer · r réécouter · l restaurer dernier · "
               "Entrée enregistrer · Échap ignorer — = ne pas toucher",
         xalign=0,

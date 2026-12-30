@@ -130,7 +130,7 @@ nonempty, single-line strings. User-defined fields are allowed.
 | `FANGE_VOCAL_SCORE`, `FANGE_VOCAL_P90_SCORE` | Automatic voice scores |
 | `FANGE_VOCAL_SOURCE` | `original`, `vggish`, or `essentia` (automatic) |
 | `FANGE_VOCAL_AUTO_CLASS` | `vocal`, `instrumental`, or `review` |
-| `FANGE_MOOD` | Personal mood label (your own vocabulary); never written automatically |
+| `FANGE_MOOD` | Personal mood label, set manually (the dialog's Ambiance group); never written automatically |
 | `FANGE_CONTEXT` | Free-text personal listening-context label |
 | `FANGE_ENERGY` | Energy label, e.g. `low` / `medium` / `high` |
 | `FANGE_ENERGY_MAX_SCORE` | Measured maximum short-term loudness (LUFS) behind `FANGE_ENERGY` |
@@ -195,12 +195,17 @@ fange-sort --from-audacious --dialog --song-ended
   `FANGE_MIN_PLAY_SECONDS` (default 5 s). Dialog mode has no
   guard — the song just ended. Only one dialog exists at a
   time; any new invocation dismisses a previous one.
-- The dialog has three radio groups — *Niveau* `0`–`4`, *Voix*
-  Oui/Non (`o`/`n`), *Énergie* Basse/Moyenne/Haute (`b`/`m`/`h`)
-  — each with `—` = leave that tag untouched. Existing values
-  are preselected. Saving with a level performs the full sort;
-  saving with `—` only updates Voix/Énergie. Enter saves, Esc
-  ignores.
+- The dialog has four radio groups — *Niveau* `0`–`4`, *Voix*
+  Oui/Non (`o`/`n`), *Énergie* Basse/Moyenne/Haute (`b`/`m`/`h`),
+  and *Ambiance* (manual mood label: happy, sad, aggressive,
+  relaxed, party, battle, goofy, imposing; mouse/arrow keys
+  only, no letter shortcuts) — each with `—` = leave that tag
+  untouched. Existing values are preselected, and keyboard
+  focus always starts on *Niveau*, so the arrows adjust the
+  level first. Saving with a level performs the full sort;
+  saving with `—` only updates Voix/Énergie/Ambiance. Enter
+  saves, Esc ignores. The last three moods are manual-only:
+  no automatic label is ever derived from the scores.
 - A sorted song is removed from the queue/playlist until
   `--restore-last`. Every sorted/deleted song credits
   `FANGE_SORTED_CREDIT_SECONDS` (default 30) via
@@ -410,10 +415,11 @@ Mood probabilities from five binary MusiCNN classifiers
 (happy, sad, aggressive, relaxed, party) plus danceability are
 stored as `FANGE_MOOD_<MOOD>_SCORE` and
 `FANGE_DANCEABILITY_SCORE` (0-1). No mood label is derived
-from them: `FANGE_MOOD` is a personal vocabulary field (your
-category list is still open) and is never written
-automatically — the scores are there to build playlists from
-meanwhile. They work directly in `fange-rebuild --list`
+from them: `FANGE_MOOD` is a personal vocabulary field, set
+only by hand (the dialog's Ambiance group offers the five
+measured moods plus manual-only battle, goofy and imposing)
+and never written automatically — the scores are there to
+build playlists from meanwhile. They work directly in `fange-rebuild --list`
 numeric conditions, e.g. `FANGE_MOOD_PARTY_SCORE>=0.7` or
 `FANGE_ENERGY_MAX_SCORE>=-14`.
 

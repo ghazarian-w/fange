@@ -678,15 +678,23 @@ def rate_song(expected, level):
 # caller) and a GUARD flag (1 = hotkey mode, 0 = dialog mode).
 # ------------------------------------------------------------
 
-def apply_extra_tags(expected, vocal, energy):
-    # Dialog Voix/Energie groups: vocal "true"/"false" ->
+DIALOG_MOODS = ("happy", "sad", "aggressive", "relaxed", "party",
+                "battle", "goofy", "imposing")
+
+
+def apply_extra_tags(expected, vocal, energy, mood=""):
+    # Dialog Voix/Energie/Ambiance groups: vocal "true"/"false" ->
     # FANGE_VOCAL_BOOL (the definitive field), energy
-    # low/medium/high -> FANGE_ENERGY. Empty = untouched.
+    # low/medium/high -> FANGE_ENERGY, mood word -> FANGE_MOOD
+    # (manual label only; no mood label is ever derived from
+    # the automatic scores). Empty = untouched.
     pairs = {}
     if vocal:
         pairs["FANGE_VOCAL_BOOL"] = vocal
     if energy:
         pairs["FANGE_ENERGY"] = energy
+    if mood:
+        pairs["FANGE_MOOD"] = mood
     if not pairs:
         return True
     try:
@@ -1010,7 +1018,10 @@ def prompt_dialog(target="", song_ended=False):
     # first, see below).
     #
     # Dialog output (one line):
-    #   save:<level>|<vocal>|<energy>   (empty field = untouched)
+    #   save:<level>|<vocal>|<energy>|<mood>
+    #                                 (empty field = untouched;
+    #                                 the mood field may be absent
+    #                                 from older dialogs)
     #   delete | restore | replay
     # Save semantics: FANGE_LEVEL is a tag like any other, but a
     # non-empty level field is the trigger for the full sorting
@@ -1123,17 +1134,20 @@ def prompt_dialog(target="", song_ended=False):
         level = fields[0] if len(fields) > 0 else ""
         vocal = fields[1] if len(fields) > 1 else ""
         energy = fields[2] if len(fields) > 2 else ""
+        mood = fields[3] if len(fields) > 3 else ""
         if level and not re.fullmatch(r"[0-4]", level):
             die(f"Invalid level from dialog: {level}")
         if vocal and vocal not in ("true", "false"):
             die(f"Invalid vocal value from dialog: {vocal}")
         if energy and energy not in ("low", "medium", "high"):
             die(f"Invalid energy value from dialog: {energy}")
+        if mood and mood not in DIALOG_MOODS:
+            die(f"Invalid mood value from dialog: {mood}")
 
-        if not level and not vocal and not energy:
+        if not level and not vocal and not energy and not mood:
             return 0
 
-        if not apply_extra_tags(target, vocal, energy):
+        if not apply_extra_tags(target, vocal, energy, mood):
             return 1
 
         # Short summary of the other metadata updated above,
@@ -1145,9 +1159,14 @@ def prompt_dialog(target="", song_ended=False):
             if extra_desc:
                 extra_desc += " "
             extra_desc += f"energy={energy}"
+        if mood:
+            if extra_desc:
+                extra_desc += " "
+            extra_desc += f"mood={mood}"
 
         if not level:
-            log_action(f"TAGS-ONLY : {target} vocal={vocal} energy={energy}")
+            log_action(f"TAGS-ONLY : {target} vocal={vocal} "
+                       f"energy={energy} mood={mood}")
             body = display_path(target)
             if extra_desc:
                 body += f" · {extra_desc}"

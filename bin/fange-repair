@@ -549,7 +549,7 @@ def repair(source):
 
     extension = source.suffix.lower()
 
-    if extension not in CONVERT and extension != ".mp3":
+    if extension not in CONVERT and extension not in (".mp3", ".flac"):
         return
 
     stats["inspected"] += 1
@@ -580,6 +580,19 @@ def repair(source):
 
             # Do not assume that a .mp3 actually contains MP3.
             stats["suspect_mp3"] += 1
+
+    elif extension == ".flac":
+
+        try:
+            FLAC(str(source))
+            stats["healthy_flac"] += 1
+            return
+
+        except MutagenError:
+
+            # A .flac may have leading garbage, corrupt metadata,
+            # or another container disguised with a .flac extension.
+            stats["suspect_flac"] += 1
 
     if original[2] != 1:
         raise ValueError("Hard-linked file")
@@ -660,6 +673,9 @@ def repair(source):
         verify_personal_tags(temporary, personal)
 
         install(source, temporary, destination, original)
+
+    if destination.suffix.lower() in EXTENSIONS:
+        ensure_identifier(destination)
 
     stats[operation] += 1
 

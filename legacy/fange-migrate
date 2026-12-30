@@ -20,7 +20,14 @@ case "${1-}" in
 esac
 
 if (( $# == 0 )); then
-    config_file="${FANGE_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/fange/config}"
+    config_dir="${XDG_CONFIG_HOME:-$HOME/.config}/fange"
+    if [[ -n ${FANGE_CONFIG:-} ]]; then
+        config_file=$FANGE_CONFIG
+    elif [[ -r $config_dir/config ]]; then
+        config_file=$config_dir/config
+    else
+        config_file=$config_dir/fange.conf
+    fi
     if [[ -r $config_file ]]; then
         # shellcheck disable=SC1090
         source "$config_file" || die "Cannot load config: $config_file"

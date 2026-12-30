@@ -78,7 +78,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
 
-from fange_config import get_config, load_config
+from fange_config import _config_path, get_config, load_config
 from fange_tagio import Tags, update
 
 
@@ -97,15 +97,6 @@ def die(message):
 # ------------------------------------------------------------
 # Configuration (config file, environment overrides it)
 # ------------------------------------------------------------
-
-def _config_path():
-    explicit = os.environ.get("FANGE_CONFIG")
-    if explicit:
-        return Path(explicit).expanduser()
-    xdg = os.environ.get("XDG_CONFIG_HOME")
-    base = Path(xdg).expanduser() if xdg else Path.home() / ".config"
-    return base / "fange" / "config"
-
 
 try:
     _file_config = load_config()

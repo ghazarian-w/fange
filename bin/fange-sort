@@ -3,7 +3,7 @@
 
 One script, two players (Quod Libet via its CLI, Audacious via
 audtool). All the sorting logic -- rating, extra tags,
-leisure-time credit, deletion, restore-last, the GTK dialog --
+deletion, restore-last, the GTK dialog --
 is shared; only the small player backend differs (current file,
 elapsed time, playlist removal, replay, seek).
 
@@ -59,9 +59,6 @@ embedded FANGE_LEVEL tags (fange-rebuild), not maintained here.
 Playback is only advanced if the sorted song is still the
 current one; a song that started meanwhile is never skipped.
 
-Every sorted/deleted song credits sorting time via
-'timer add-seconds' (30 seconds by default), which
-maintains the leisure timer.
 """
 
 import fcntl
@@ -134,14 +131,6 @@ _xdg_state = os.environ.get("XDG_STATE_HOME") \
 state_dir = config_value("FANGE_STATE_DIR", f"{_xdg_state}/fange")
 # Action log and dialog lock names are part of the on-disk state.
 log_file = config_value("FANGE_LOG_FILE", f"{state_dir}/quodlibet.log")
-# The credit is defined in the Fange config
-# (FANGE_SORTED_CREDIT_SECONDS); unset means the default of
-# 30 seconds per sorted/deleted song, empty disables it.
-if "FANGE_SORTED_CREDIT_SECONDS" in os.environ:
-    sorted_credit_seconds = os.environ["FANGE_SORTED_CREDIT_SECONDS"]
-else:
-    sorted_credit_seconds = _file_config.get(
-        "FANGE_SORTED_CREDIT_SECONDS", "30")
 last_log = config_value("FANGE_LAST_LOG", f"{state_dir}/Last.log")
 current_file = config_value(
     "FANGE_CURRENT_FILE", f"{state_dir}/Currentlyplaying.txt")
@@ -177,8 +166,8 @@ which player is running/playing.
 
 Dialog mode (song-end hook / manual, NO minimum-played guard,
 target pinned at launch and shown, only one dialog at a time):
-  (no argument)            GTK dialog (fange-dialog): Niveau 0-4, Voix,
-                           Énergie, Supprimer, Restaurer dernier, Réécouter
+  (no argument)            GTK dialog (fange-dialog): Level 0-4, Voice,
+                           Energy, Delete, Restore last, Replay
   --dialog [--target FILE] Same dialog, optionally pinning FILE as the
       [--song-ended]         target (the song that just ended; player
                            hooks pass it, Audacious may pass "%f").
@@ -206,10 +195,6 @@ Configuration (config file or environment):
   FANGE_PLAYLIST_DIR       M3U playlist directory (maintained on rating)
   FANGE_STATE_DIR          Log/last state (default: ~/.local/state/fange)
   FANGE_LOG_FILE           Action log (default: $FANGE_STATE_DIR/quodlibet.log)
-  FANGE_SORTED_CREDIT_SECONDS
-                           Seconds credited per sorted song via
-                           'timer add-seconds' (default: 30;
-                           set empty to disable time credit)
   FANGE_LAST_LOG           Last sorted file (default: $FANGE_STATE_DIR/Last.log)
   FANGE_CURRENT_FILE       Current song file (default: $FANGE_STATE_DIR/Currentlyplaying.txt)
   FANGE_DIALOG_LOCK_FILE   Single-instance dialog lock (default: $FANGE_STATE_DIR/quodlibet-dialog.lock)
@@ -404,7 +389,7 @@ def play_now():
 
 
 # ------------------------------------------------------------
-# Notifications, logging + sorting-time credit
+# Notifications and logging
 # ------------------------------------------------------------
 
 def notify_user(title, body="", urgency=None):
@@ -426,18 +411,6 @@ def log_action(message):
     Path(log_file).parent.mkdir(parents=True, exist_ok=True)
     with open(log_file, "a", encoding="utf-8") as stream:
         stream.write(message + "\n")
-
-
-def credit_sorted_time():
-    # Sorting is not leisure time, but it earns leisure time. The
-    # timer tool owns all timer state; fange-sort only reports the
-    # credit. Best effort: a missing/failing timer must never
-    # break sorting itself (the song is already rated by now).
-    if not sorted_credit_seconds:
-        return
-    if shutil.which("timer") is None:
-        return
-    subprocess.run(["timer", "add-seconds", sorted_credit_seconds])
 
 
 # ------------------------------------------------------------
@@ -683,7 +656,7 @@ DIALOG_LANGUAGES = ("en", "fr", "jp", "ko", "it", "es", "pt",
 
 def apply_extra_tags(expected, vocal, energy, mood="",
                      contexts=None, language=""):
-    # Dialog Voix/Energie/Mood/Langue/Contexte groups: vocal
+    # Dialog Voice/Energy/Mood/Language/Context groups: vocal
     # "true"/"false" -> FANGE_VOCAL_BOOL (the definitive
     # field), energy low/medium/high -> FANGE_ENERGY, mood
     # word -> FANGE_MOOD (manual label only; no mood label is
@@ -725,7 +698,7 @@ def apply_extra_tags(expected, vocal, energy, mood="",
 def set_level(level, expected, apply_guard, extra_desc=""):
     # lvl TARGET GUARD [EXTRA_DESC]
     # EXTRA_DESC optionally names other metadata just updated by
-    # the caller (dialog Voix/Energie), shown in the notification.
+    # the caller (dialog Voice/Energy), shown in the notification.
     if not re.fullmatch(r"[0-4]", level):
         die("Rating must be an integer from 0 to 4")
     if not expected:
@@ -751,7 +724,6 @@ def set_level(level, expected, apply_guard, extra_desc=""):
         notify_user("Error", display_path(expected), "critical")
         return 1
 
-    credit_sorted_time()
 
     # The rating is attached to the pinned target regardless of
     # what is playing now. Removal targets that exact file;
@@ -776,7 +748,6 @@ def delete_current(expected, apply_guard):
         die(f"Failed to trash: {expected}")
     log_action(f"DELETED : {expected}")
     notify_user("Deleted", display_path(expected))
-    credit_sorted_time()
     remove_from_evaluation(expected)
     return 0
 
@@ -839,7 +810,7 @@ def replay_current():
 
 
 def replay_song(expected):
-    # Dialog "Réécouter": replay the PINNED target song, which is
+    # Dialog "Replay": replay the PINNED target song, which is
     # not necessarily the song playing now. At song end the player
     # usually auto-advances (it does not loop back), so seeking the
     # current song to 0 would replay the NEXT song instead.
@@ -1023,7 +994,7 @@ def dialog_failure(message):
 def prompt_dialog(target="", song_ended=False):
     # The target is pinned here, shown in the dialog, and every
     # action applies to that pinned file -- so whether the player
-    # loops the song, auto-advances, or Réécouter must replay the
+    # loops the song, auto-advances, or Replay must replay the
     # ended song, the action cannot be redirected to the next
     # song. No minimum-played guard in this mode: the song has
     # ended, i.e. it has been heard in full.
@@ -1046,11 +1017,11 @@ def prompt_dialog(target="", song_ended=False):
     # non-empty level field is the trigger for the full sorting
     # action (exactly like a full sort: the rating writes
     # FANGE_EVALUATED_DATE and updates the level playlists, the
-    # song is unqueued/removed, sorting-time credit is given;
-    # Voix/Energie are written first). A save with an empty level
-    # but Voix/Energie set is tags-only: only those tags change --
+    # song is unqueued/removed;
+    # Voice/Energy are written first). A save with an empty level
+    # but Voice/Energy set is tags-only: only those tags change --
     # FANGE_LEVEL itself is left untouched and the song is NOT
-    # sorted (stays queued, no date/playlists/credit). A save
+    # sorted (stays queued, no date/playlists). A save
     # with everything empty is a no-op.
     global dialog_bin
 

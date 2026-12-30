@@ -2,8 +2,8 @@
 """Fange GTK rating dialog.
 
 Standalone prompt used by fange-sort's dialog (song-end) mode.
-Multiple independent radio groups (Niveau / Voix / Énergie /
-Mood / Langue) with
+Multiple independent radio groups (Level / Voice / Energy /
+Mood / Language) with
 single-character keyboard shortcuts that also move the visible
 radio buttons, mouse support, and buttons for the special
 actions (delete / restore-last / replay).
@@ -14,7 +14,7 @@ already-loaded Gdk 4.0 with a Gtk 3.0 request) is a hard error.
 
 Output contract (stdout, exactly one line on success):
     save:<level>|<vocal>|<energy>|<mood>|<contexts>|<language>
-                                    e.g. save:3|true|low|party|travail|fr
+                                    e.g. save:3|true|low|party|work|fr
                                     empty field = leave untouched
                                     (contexts is comma-separated;
                                     an empty contexts field with
@@ -52,14 +52,14 @@ from pathlib import Path
 MOOD_VALUES = ("happy", "sad", "aggressive", "relaxed", "party",
                "battle", "goofy", "imposing")
 
-# Manual listening contexts (Contexte toggles, multi-valued
+# Manual listening contexts (Context toggles, multi-valued
 # FANGE_CONTEXT). Stored lowercase; labels capitalized.
 # The vocabulary is open: unknown values already on a file
 # get their own toggle, and fange-tag can set others.
-CONTEXT_VALUES = ("travail", "public", "exercice", "détente",
-                  "appréciation", "eros", "lecture", "soirée")
+CONTEXT_VALUES = ("work", "public", "exercise", "relaxation",
+                  "appreciation", "reading", "evening")
 
-# Manual lyrics-language labels (Langue group), in rough
+# Manual lyrics-language labels (Language group), in rough
 # order of commonality in the collection. "null" = lyrics
 # in purposely made-up words; "dog" = sung by dogs (the
 # user counts it). Keys are the codes themselves
@@ -69,14 +69,14 @@ LANGUAGE_VALUES = ("en", "fr", "jp", "ko", "it", "es", "pt",
 
 # (key, label) choices per group; "" is the "leave untouched" choice.
 GROUPS = [
-    ("Niveau", [("", "—"), ("0", "0"), ("1", "1"), ("2", "2"),
+    ("Level", [("", "—"), ("0", "0"), ("1", "1"), ("2", "2"),
                 ("3", "3"), ("4", "4")]),
-    ("Voix", [("", "—"), ("o", "Oui"), ("n", "Non")]),
-    ("Énergie", [("", "—"), ("b", "Basse"), ("m", "Moyenne"),
-                 ("h", "Haute")]),
+    ("Voice", [("", "—"), ("o", "Yes"), ("n", "No")]),
+    ("Energy", [("", "—"), ("b", "Low"), ("m", "Medium"),
+                 ("h", "High")]),
     ("Mood", [("", "—")] + [(mood, mood.capitalize())
                                 for mood in MOOD_VALUES]),
-    ("Langue", [("", "—")] + [(code, code)
+    ("Language", [("", "—")] + [(code, code)
                                 for code in LANGUAGE_VALUES]),
 ]
 
@@ -93,9 +93,9 @@ def normalize_energy(value):
     if not value:
         return ""
     return {
-        "low": "low", "basse": "low",
-        "medium": "medium", "moyenne": "medium",
-        "high": "high", "haute": "high",
+        "low": "low",
+        "medium": "medium",
+        "high": "high",
     }.get(value.strip().lower(), "")
 
 
@@ -282,12 +282,12 @@ def build_content(Gtk, target, title, preselected):
         buttons[chosen].set_active(True)
         groups.append(buttons)
 
-    # Contexte: independent toggles (multi-valued), not a
+    # Context: independent toggles (multi-valued), not a
     # radio group. Known contexts always shown; any other
     # values already on the file get their own toggle too,
     # so saving never silently drops them.
     context_row = len(GROUPS)
-    grid.attach(Gtk.Label(label="Contexte", xalign=0),
+    grid.attach(Gtk.Label(label="Context", xalign=0),
                 0, context_row, 1, 1)
     context_toggles = []
     preselected_contexts = preselected[5] if len(preselected) > 5 \
@@ -301,16 +301,16 @@ def build_content(Gtk, target, title, preselected):
         grid.attach(toggle, column, context_row, 1, 1)
         context_toggles.append((value, toggle))
 
-    # Keyboard focus always starts on Niveau -- the foremost
+    # Keyboard focus always starts on Level -- the foremost
     # decision -- so the arrow keys adjust that group first,
     # whatever values the other groups already hold.
     focus_button = groups[0].get(preselected[0], groups[0][""])
 
     hint = Gtk.Label(
-        label="Touches : 0–4 niveau · o/n voix · b/m/h énergie · "
-              "mood/langue/contexte : souris · "
-              "d supprimer · r réécouter · l restaurer dernier · "
-              "Entrée enregistrer · Échap ignorer — = ne pas toucher",
+        label="Keys: 0–4 level · o/n voice · b/m/h energy · "
+              "mood/language/context: mouse · "
+              "d delete · r replay · l restore last · "
+              "Enter save · Esc ignore — = leave untouched",
         xalign=0,
     )
     set_wrap(hint)
@@ -400,11 +400,11 @@ def run_gtk3(Gtk, Gdk, target, title, preselected):
     dialog.set_modal(True)
 
     dialog.add_buttons(
-        "Supprimer", RESPONSE_DELETE,
-        "Restaurer dernier", RESPONSE_RESTORE,
-        "Réécouter", RESPONSE_REPLAY,
-        "Ignorer", Gtk.ResponseType.CANCEL,
-        "Enregistrer", Gtk.ResponseType.OK,
+        "Delete", RESPONSE_DELETE,
+        "Restore last", RESPONSE_RESTORE,
+        "Replay", RESPONSE_REPLAY,
+        "Ignore", Gtk.ResponseType.CANCEL,
+        "Save", Gtk.ResponseType.OK,
     )
     dialog.set_default_response(Gtk.ResponseType.OK)
 
@@ -476,11 +476,11 @@ def run_gtk4(Gtk, Gdk, target, title, preselected):
             header.pack_start(button)
         return button
 
-    header_button("Supprimer", "delete")
-    header_button("Restaurer dernier", "restore")
-    header_button("Réécouter", "replay")
-    header_button("Ignorer", "cancel", pack_end=True)
-    save_button = header_button("Enregistrer", "ok",
+    header_button("Delete", "delete")
+    header_button("Restore last", "restore")
+    header_button("Replay", "replay")
+    header_button("Ignore", "cancel", pack_end=True)
+    save_button = header_button("Save", "ok",
                                 pack_end=True, suggested=True)
     try:
         window.set_default_widget(save_button)

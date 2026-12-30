@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 import argparse
-import csv
 import fcntl
 import json
 import os
@@ -10,6 +9,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import uuid
 
 from collections import Counter
 from datetime import datetime
@@ -24,7 +24,8 @@ from mutagen.flac import FLAC
 SCRIPT_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPT_DIR.parent / "lib"))
 
-from fange_config import get_config, get_config_list
+from fange_config import get_config
+from fange_tagio import EXTENSIONS, Tags, update
 
 
 # ============================================================
@@ -43,16 +44,7 @@ BACKUPS = (
 
 CONVERT = {".wav", ".m4a", ".ogg", ".oga"}
 
-REMOTE_ROOTS = get_config_list("FANGE_OLD_ROOTS")
-
-CSV_FILES = tuple(
-    Path(p).expanduser() for p in get_config_list("FANGE_CSV_FILES")
-)
-
-ENRICH = SCRIPT_DIR / "fange-enrich"
-
 stats = Counter()
-translations = {}
 
 
 # ============================================================
@@ -75,12 +67,6 @@ parser.add_argument(
     help="Actually repair files and filenames"
 )
 
-parser.add_argument(
-    "--retry-voices",
-    action="store_true",
-    help="Retry Essentia enrichment on repaired audio"
-)
-
 args = parser.parse_args()
 
 root = args.directory.expanduser().resolve()
@@ -94,19 +80,6 @@ if root == BACKUPS or root in BACKUPS.parents or BACKUPS in root.parents:
 for dependency in ("ffmpeg", "ffprobe", "mv"):
     if not shutil.which(dependency):
         parser.error(f"Missing dependency: {dependency}")
-
-if args.retry_voices:
-
-    if root != LIBRARY and LIBRARY not in root.parents:
-        parser.error("--retry-voices requires your actual music collection")
-
-    for path in (*CSV_FILES, ENRICH):
-        if not path.is_file():
-            parser.error(f"Missing: {path}")
-
-    if not os.access(ENRICH, os.X_OK):
-        parser.error(f"Not executable: {ENRICH}")
-
 
 if args.apply:
 
@@ -535,7 +508,44 @@ def install(source, temporary, destination, original):
 # Individual music repair
 # ============================================================
 
+def ensure_identifier(path):
+
+    """Stamp a fresh FANGE_ID on files that have none.
+
+    Repair walks the whole library, so ID upkeep belongs here
+    (like fange-essentia --scan); audit stays read-only. Dry
+    runs only count. Unreadable files are skipped quietly --
+    the repair proper below reports them."""
+
+    try:
+        current = Tags(path).get("FANGE_ID")
+    except Exception:
+        return
+
+    if current is not None:
+        return
+
+    stats["missing_ids"] += 1
+
+    if not args.apply:
+        return
+
+    new_id = str(uuid.uuid4())
+
+    def request(get):
+        return {"FANGE_ID": get("FANGE_ID") or new_id}
+
+    try:
+        update(path, request)
+        stats["ids_stamped"] += 1
+    except Exception as error:
+        problem(path, error)
+
+
 def repair(source):
+
+    if source.suffix.lower() in EXTENSIONS:
+        ensure_identifier(source)
 
     extension = source.suffix.lower()
 
@@ -658,18 +668,6 @@ def repair(source):
         flush=True
     )
 
-    # Record extension changes for historical Essentia results.
-
-    if args.retry_voices:
-
-        for prefix in REMOTE_ROOTS:
-
-            old = prefix + str(source.relative_to(LIBRARY))
-            new = prefix + str(destination.relative_to(LIBRARY))
-
-            translations[old] = new
-
-
 # ============================================================
 # Recursive traversal
 #
@@ -704,62 +702,6 @@ for directory, directories, filenames in os.walk(
 
 
 # ============================================================
-# Optional historical Essentia retry
-# ============================================================
-
-def retry_voices():
-
-    directory = archive / "voice-results"
-    directory.mkdir()
-
-    filtered = []
-
-    for original in CSV_FILES:
-
-        destination = directory / original.name
-        filtered.append(destination)
-
-        with original.open(
-            encoding="utf-8-sig", newline=""
-        ) as source, destination.open(
-            "w", encoding="utf-8", newline=""
-        ) as target:
-
-            delimiter = "\t" if "\t" in source.readline() else ","
-            source.seek(0)
-
-            reader = csv.reader(source, delimiter=delimiter)
-            writer = csv.writer(target)
-
-            header = next(reader)
-            column = header.index("path")
-
-            writer.writerow(header)
-
-            for row in reader:
-
-                if len(row) <= column:
-                    continue
-
-                if row[column] in translations:
-
-                    row[column] = translations[row[column]]
-                    writer.writerow(row)
-
-    print("\nRetrying voice enrichment...", flush=True)
-
-    result = subprocess.run([
-        ENRICH,
-        LIBRARY,
-        "--voices", *filtered,
-        "--apply"
-    ])
-
-    if result.returncode:
-        problem(directory, "Voice enrichment reported problems")
-
-
-# ============================================================
 # Final report
 # ============================================================
 
@@ -777,20 +719,14 @@ print(f"ID3 upgrades:           {stats['upgrade']:9,d}")
 print(f"MP3 remuxes:            {stats['remux']:9,d}")
 print(f"FLAC conversions:       {stats['flac']:9,d}")
 print(f"UTF-8 name repairs:     {stats['renamed']:9,d}")
+print(f"Files without FANGE_ID: {stats['missing_ids']:9,d}")
+print(f"IDs stamped:            {stats['ids_stamped']:9,d}")
 print(f"Problems:               {stats['errors']:9,d}")
 print()
 
 if args.apply:
 
     print(f"Originals stored in: {archive / 'originals'}", flush=True)
-
-    if args.retry_voices and translations:
-
-        try:
-            retry_voices()
-
-        except Exception as error:
-            problem(archive, error)
 
 else:
 

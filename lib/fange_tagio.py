@@ -147,6 +147,36 @@ class Tags:
 
         return value
 
+    def keys(self):
+
+        """Logical Fange keys currently present on the file."""
+
+        tags = self.audio.tags
+
+        if tags is None:
+            return ()
+
+        result = []
+
+        for field in tags.keys():
+
+            key = field
+            if self.prefix and field.startswith(self.prefix):
+                key = field[len(self.prefix):]
+
+            # Vorbis-family containers report keys in lowercase;
+            # logical fields are the uppercased names.
+            key = key.upper()
+
+            try:
+                validate(key, None)
+            except ValueError:
+                continue
+
+            result.append(key)
+
+        return tuple(result)
+
     def save(self, changes):
 
         audio = self.audio

@@ -48,21 +48,15 @@ Ensure `~/.local/bin` (or your chosen `$PREFIX/bin`) is on your `PATH`.
 
 | Command | Description |
 | --- | --- |
-| `fange-tag` | Low-level `get`, `set`, and `unset` for embedded `FANGE_*` metadata tags |
-| `fange-rate` | Rate a track (`0`–`4`), stamp `FANGE_EVALUATED_DATE`, and update playlists |
-| `fange-unsort` | Remove `FANGE_LEVEL` from every track listed in an `.m3u` playlist |
+| `fange-tag` | Low-level `get`, `set`, and `unset` for embedded `FANGE_*` metadata tags (single files and bulk operations via `--playlist`/`--files-from`) |
 | `fange-rebuild` | Rebuild M3U playlists from embedded `FANGE_*` metadata in a music directory; optionally imports them all into Audacious or Quod Libet (`--import-to`, or an interactive prompt after the rebuild) |
-| `fange-identify` | Assign persistent `FANGE_ID` UUIDs to audio files missing one |
 | `fange-audit` | Read-only inspection and validation of embedded `FANGE_*` metadata |
-| `fange-enrich` | Bulk-apply metadata (e.g. evaluation dates, vocal scores) from CSV/options |
 | `fange-essentia` | Automatic energy/mood/voice measurement with Essentia (optional, CPU-only, self-setting-up): energy from maximum loudness, mood/danceability/voice scores; cache-first by default (`--scan` discovers new files), resumable across sessions |
 | `fange-repair` | Repair and reconcile library metadata issues |
-| `fange-sanitize` | Strip `FANGE_*` metadata from disposable copies of music files |
 | `fange-sort` | Player-independent front-end (Quod Libet + Audacious, one shortcut set): rate/delete the playing song and advance (replaces the legacy Audacious script) |
-| `fange-quodlibet` | Compatibility shim forcing the Quod Libet backend of `fange-sort` (keeps existing plugins/xbindkeys entries working) |
 | `fange-dialog` | GTK rating dialog used by `fange-sort` dialog mode (Niveau/Voix/Énergie radio groups; usually not run directly) |
 
-Run any command with `--help` for detailed usage.
+Run most commands with `--help` for detailed usage.
 
 ## Configuration
 
@@ -95,8 +89,7 @@ Environment variables take precedence over the config file. Key variables:
   (song-end hooks always pass this, so no detection is needed then),
   `FANGE_PLAYER`, or auto-detection (probes both players; if both are
   running, whichever is playing wins). Existing xbindkeys entries can
-  simply point at `fange-sort` with the same flags — or keep calling
-  `fange-quodlibet`, the compatibility shim that forces Quod Libet.
+  simply point at `fange-sort` with the same flags.
   - *Dialog (song-end) mode* (`fange-sort`, or `--dialog [--target FILE]`
     for a song-ended plugin/hook): the GTK `fange-dialog` window with the
     target file pinned and shown, only one dialog at a time, and **no**
@@ -109,8 +102,9 @@ Environment variables take precedence over the config file. Key variables:
     values are preselected (keyboard focus lands on the first one).
     `—` means
     "leave that metadata untouched". Saving with a level sorts the
-    song (Voix/Énergie are written via `fange-tag` to
-    `FANGE_VOCAL_BOOL`/`FANGE_ENERGY` first); saving with the level
+    song (Voix/Énergie are written to
+    `FANGE_VOCAL_BOOL`/`FANGE_ENERGY` together with the level);
+    saving with the level
     left at `—` is tags-only: only Voix/Énergie change, `FANGE_LEVEL`
     is untouched and the song is not sorted (it stays queued).
     *Réécouter* replays the pinned target song, even if the player
@@ -120,8 +114,10 @@ Environment variables take precedence over the config file. Key variables:
     (`python3-gi gir1.2-gtk-3.0`) or a stale `--copy` install made
     before `fange-dialog` existed (re-run `./install.sh`).
     Song-end hook commands:
-    - Quod Libet (song-ended plugin): `fange-sort --from-quodlibet --dialog --target <ended-file>`
-      (plugins still calling `fange-quodlibet` keep working via the shim)
+    - Quod Libet: enable the bundled event plugin
+      `plugins/quodlibet/fange_sort.py` (copy or symlink it into
+      `~/.config/quodlibet/plugins/`); when a track ends it launches
+      `fange-sort --from-quodlibet --dialog --target <ended-file>`
     - Audacious: enable the *Song Change* plugin (Preferences → Plugins →
       General) and put
       `fange-sort --from-audacious --dialog --song-ended`
@@ -159,7 +155,7 @@ Fange stores personal metadata in standard custom tags prefixed with `FANGE_`:
 - `FANGE_ID` — persistent UUID identifying a track
 - `FANGE_LEVEL` — integer rating from `0` to `4`
 - `FANGE_EVALUATED_DATE` — ISO date (`YYYY-MM-DD`) when the track was last rated
-- `FANGE_VOCAL_*` — optional vocal classification metadata used by `fange-enrich`
+- `FANGE_VOCAL_*` — optional vocal classification metadata (automatic scores from `fange-essentia`)
 - `FANGE_VOCAL_BOOL` — definitive voice decision (`true`/`false`), set from the dialog's *Voix* group
 - `FANGE_ENERGY` — energy classification (`low`/`medium`/`high`), set from the dialog's *Énergie* group
 

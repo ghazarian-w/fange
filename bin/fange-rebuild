@@ -1,808 +1,789 @@
-#!/usr/bin/env bash
+#!/usr/bin/env python3
+"""Regenerate Fange playlists from the embedded tags.
 
-set -euo pipefail
+The six standard playlists (Level_0..Level_4, Unsorted) are
+always generated, plus each --list NAME CONDITION... custom
+playlist. Membership comes from the tags, never from FANGE_ID.
+Optionally import the result into Audacious (new named playlist
+tabs) or Quod Libet (native .xspf playlists in its playlist
+directory).
 
-die() {
-    printf 'fange-rebuild: %s\n' "$*" >&2
-    exit 2
-}
-
-usage='Usage:
+Usage:
   fange-rebuild MUSIC_DIRECTORY [PLAYLIST_DIRECTORY]
                 [--jobs N]
                 [--import-to=audacious|quodlibet|none]
-                [--list NAME CONDITION ...] ...'
+                [--list NAME CONDITION ...] ...
+"""
 
-# ------------------------------------------------------------
-# Configuration
-# ------------------------------------------------------------
-
-case "${1-}" in
-    -h|--help) echo "$usage"; exit 0 ;;
-    ''|-*)     die "$usage" ;;
-esac
-
-[[ -d $1 ]] || die "Not a directory: $1"
-
-root=$(realpath -e -- "$1")
-shift
-
-[[ $root != / ]] || die "Refusing to scan filesystem root"
-
-# The config is always loaded: besides the playlist directory it
-# may define the optional post-rebuild import target and the
-# player binaries. A positional PLAYLIST_DIRECTORY still wins
-# over FANGE_PLAYLIST_DIR.
-config_file="${FANGE_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/fange/config}"
-if [[ -r $config_file ]]; then
-    # shellcheck disable=SC1090
-    source "$config_file" || die "Cannot load config: $config_file"
-fi
-
-if (( $# )) && [[ $1 != -* ]]; then
-
-    out=$1
-    shift
-
-else
-
-    out="${FANGE_PLAYLIST_DIR:-${RFo:-}}"
-    [[ -n $out ]] ||
-        die "Playlist directory not specified. Pass PLAYLIST_DIRECTORY or set FANGE_PLAYLIST_DIR."
-
-fi
-
-[[ -d $out ]] || die "Invalid playlist directory: $out"
-
-out=$(realpath -e -- "$out")
-
-# ------------------------------------------------------------
-# Optional import of the rebuilt playlists into a player.
-# --import-to is a fange-rebuild (bash) option, so it is
-# stripped here; everything else is passed to the generator.
-# ------------------------------------------------------------
-
-import_to="${FANGE_REBUILD_IMPORT_TO:-}"
-rebuild_args=()
-
-while (( $# )); do
-    case $1 in
-        --import-to)
-            (( $# >= 2 )) || die "Missing value for --import-to"
-            import_to=$2
-            shift 2
-            ;;
-        --import-to=*)
-            import_to=${1#--import-to=}
-            shift
-            ;;
-        *)
-            rebuild_args+=("$1")
-            shift
-            ;;
-    esac
-done
-
-import_to=${import_to,,}
-
-case $import_to in
-    ''|none|audacious|quodlibet) ;;
-    *)
-        die "Invalid --import-to value: $import_to (expected audacious, quodlibet, or none)"
-        ;;
-esac
-
-ql_bin="${FANGE_QUODLIBET_BIN:-quodlibet}"
-aud_bin="${FANGE_AUDTOOL_BIN:-audtool}"
-aud_selection_displayed=0
-
-# ------------------------------------------------------------
-# Lock and temporary workspace
-# ------------------------------------------------------------
-
-exec 8>>"$out/.fange-playlists.lock"
-
-flock -n 8 || die "Another playlist operation is running"
-
-work=$(mktemp -d -- "$out/.fange-build.XXXXXXXX")
-
-cleanup_rebuild() {
-    rm -rf -- "$work"
-    # If an Audacious import was interrupted, put playlist
-    # selection back to the default (playing playlist).
-    if [[ ${aud_selection_displayed:-0} == 1 ]]; then
-        "${aud_bin:-audtool}" --select-playing >/dev/null 2>&1 || true
-    fi
-}
-
-trap cleanup_rebuild EXIT
-
-# ------------------------------------------------------------
-# Filesystem inventory
-# ------------------------------------------------------------
-
-echo "Building filesystem inventory..."
-
-find "$root" -type f \
-    ! -name '.fange-tag.*' \
-    -print0 > "$work/inventory" ||
-    die "Filesystem traversal failed"
-
-# ------------------------------------------------------------
-# Parallel metadata reader and playlist generator
-#
-# A persistent pool of Mutagen workers reads the collection.
-# Only the parent process writes playlists.
-# ------------------------------------------------------------
-
-python3 -X utf8 - "$work" "${rebuild_args[@]}" <<'PYTHON'
-
-import argparse
-import math
-import operator
+import fcntl
 import os
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
 
-from contextlib import ExitStack
-from multiprocessing import get_context
 from pathlib import Path
 
-from mutagen import File
-from mutagen.mp3 import MP3
-from mutagen.mp4 import MP4
-from mutagen.flac import FLAC
-from mutagen.oggvorbis import OggVorbis
-from mutagen.oggopus import OggOpus
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
+
+from fange_config import get_config
 
 
-# ------------------------------------------------------------
-# Arguments
-# ------------------------------------------------------------
-
-work = Path(sys.argv[1])
-
-parser = argparse.ArgumentParser(
-    prog="fange-rebuild",
-    allow_abbrev=False,
-    add_help=False
-)
-
-parser.add_argument(
-    "--jobs",
-    type=int,
-    default=min(8, os.cpu_count() or 1)
-)
-
-parser.add_argument(
-    "--list",
-    dest="playlists",
-    action="append",
-    nargs="+",
-    default=[]
-)
-
-args = parser.parse_args(sys.argv[2:])
-
-if args.jobs < 1:
-    parser.error("--jobs must be positive")
+USAGE = 'Usage:\n  fange-rebuild MUSIC_DIRECTORY [PLAYLIST_DIRECTORY]\n                [--jobs N]\n                [--import-to=audacious|quodlibet|none]\n                [--list NAME CONDITION ...] ...'
 
 
-# ------------------------------------------------------------
-# Supported formats
-# ------------------------------------------------------------
-
-TAGGABLE = (
-    ".mp3", ".flac", ".ogg", ".oga", ".opus", ".m4a"
-)
-
-INVENTORY_ONLY = (
-    ".wav", ".aif", ".aiff", ".ape", ".wv", ".aac", ".wma"
-)
-
-LEVEL = "FANGE_LEVEL"
-
-fields = {LEVEL}
-
-standard = [f"Level_{n}" for n in range(5)] + ["Unsorted"]
-
-custom = {}
+def die(message):
+    print(f"fange-rebuild: {message}", file=sys.stderr)
+    sys.exit(2)
 
 
-# ------------------------------------------------------------
-# Compile custom playlist conditions
-# ------------------------------------------------------------
-
-from datetime import date
-
-KEY = r"FANGE_[A-Z][A-Z0-9_]*"
-
-comparisons = {
-    "=":  operator.eq,
-    "!=": operator.ne,
-    ">=": operator.ge,
-    "<=": operator.le,
-    ">":  operator.gt,
-    "<":  operator.lt
-}
+_GENERATE_INSPECT = None
 
 
-def number(value):
-
-    result = float(value)
-
-    if not math.isfinite(result):
-        raise ValueError("Expected a finite number")
-
-    return result
+def _inspect_worker(path):
+    # Fork-pool trampoline for the generator's nested inspect().
+    return _GENERATE_INSPECT(path)
 
 
-def calendar_date(value):
+def generate(work, argv):
 
-    result = date.fromisoformat(value)
+    import argparse
+    import math
+    import operator
+    import os
+    import re
+    import sys
 
-    if result.isoformat() != value:
-        raise ValueError("Expected YYYY-MM-DD")
+    from contextlib import ExitStack
+    from multiprocessing import get_context
+    from pathlib import Path
 
-    return result
+    from mutagen import File
+    from mutagen.mp3 import MP3
+    from mutagen.mp4 import MP4
+    from mutagen.flac import FLAC
+    from mutagen.oggvorbis import OggVorbis
+    from mutagen.oggopus import OggOpus
 
 
-def compile_condition(expression):
+    # ------------------------------------------------------------
+    # Arguments
+    # ------------------------------------------------------------
 
-    # --------------------------------------------------------
-    # Presence and absence
-    # --------------------------------------------------------
 
-    present = re.fullmatch(rf"({KEY})\?", expression)
-    absent = re.fullmatch(rf"!({KEY})", expression)
-
-    if present or absent:
-
-        key = (present or absent).group(1)
-        fields.add(key)
-
-        wanted = present is not None
-
-        return lambda tags: (key in tags) == wanted
-
-    # --------------------------------------------------------
-    # Ordinary comparisons
-    # --------------------------------------------------------
-
-    match = re.fullmatch(
-        rf"({KEY})(>=|<=|!=|=|>|<)(.+)",
-        expression
+    parser = argparse.ArgumentParser(
+        prog="fange-rebuild",
+        allow_abbrev=False,
+        add_help=False
     )
 
-    if not match:
-        parser.error(f"Invalid condition: {expression}")
+    parser.add_argument(
+        "--jobs",
+        type=int,
+        default=min(8, os.cpu_count() or 1)
+    )
 
-    key, symbol, expected = match.groups()
+    parser.add_argument(
+        "--list",
+        dest="playlists",
+        action="append",
+        nargs="+",
+        default=[]
+    )
 
-    fields.add(key)
+    args = parser.parse_args(argv)
 
-    compare = comparisons[symbol]
+    if args.jobs < 1:
+        parser.error("--jobs must be positive")
 
-    # All fields ending in _DATE use calendar comparisons.
-    # Other equality tests retain exact textual matching.
-    # Other ordered comparisons are numerical.
 
-    if key.endswith("_DATE"):
-        convert = calendar_date
-        expected_type = "ISO date (YYYY-MM-DD)"
+    # ------------------------------------------------------------
+    # Supported formats
+    # ------------------------------------------------------------
 
-    elif symbol in ("=", "!="):
-        convert = str
-        expected_type = "text"
+    TAGGABLE = (
+        ".mp3", ".flac", ".ogg", ".oga", ".opus", ".m4a"
+    )
 
-    else:
-        convert = number
-        expected_type = "number"
+    INVENTORY_ONLY = (
+        ".wav", ".aif", ".aiff", ".ape", ".wv", ".aac", ".wma"
+    )
 
-    try:
-        target = convert(expected)
+    LEVEL = "FANGE_LEVEL"
 
-    except (TypeError, ValueError, OverflowError):
-        parser.error(f"Expected {expected_type}: {expression}")
+    fields = {LEVEL}
 
-    def matches(tags):
+    standard = [f"Level_{n}" for n in range(5)] + ["Unsorted"]
 
-        values = tags.get(key)
+    custom = {}
 
-        # Missing fields never satisfy ordinary comparisons,
-        # including inequality.
-        if not values:
-            return False
+
+    # ------------------------------------------------------------
+    # Compile custom playlist conditions
+    # ------------------------------------------------------------
+
+    from datetime import date
+
+    KEY = r"FANGE_[A-Z][A-Z0-9_]*"
+
+    comparisons = {
+        "=":  operator.eq,
+        "!=": operator.ne,
+        ">=": operator.ge,
+        "<=": operator.le,
+        ">":  operator.gt,
+        "<":  operator.lt
+    }
+
+
+    def number(value):
+
+        result = float(value)
+
+        if not math.isfinite(result):
+            raise ValueError("Expected a finite number")
+
+        return result
+
+
+    def calendar_date(value):
+
+        result = date.fromisoformat(value)
+
+        if result.isoformat() != value:
+            raise ValueError("Expected YYYY-MM-DD")
+
+        return result
+
+
+    def compile_condition(expression):
+
+        # --------------------------------------------------------
+        # Presence and absence
+        # --------------------------------------------------------
+
+        present = re.fullmatch(rf"({KEY})\?", expression)
+        absent = re.fullmatch(rf"!({KEY})", expression)
+
+        if present or absent:
+
+            key = (present or absent).group(1)
+            fields.add(key)
+
+            wanted = present is not None
+
+            return lambda tags: (key in tags) == wanted
+
+        # --------------------------------------------------------
+        # Ordinary comparisons
+        # --------------------------------------------------------
+
+        match = re.fullmatch(
+            rf"({KEY})(>=|<=|!=|=|>|<)(.+)",
+            expression
+        )
+
+        if not match:
+            parser.error(f"Invalid condition: {expression}")
+
+        key, symbol, expected = match.groups()
+
+        fields.add(key)
+
+        compare = comparisons[symbol]
+
+        # All fields ending in _DATE use calendar comparisons.
+        # Other equality tests retain exact textual matching.
+        # Other ordered comparisons are numerical.
+
+        if key.endswith("_DATE"):
+            convert = calendar_date
+            expected_type = "ISO date (YYYY-MM-DD)"
+
+        elif symbol in ("=", "!="):
+            convert = str
+            expected_type = "text"
+
+        else:
+            convert = number
+            expected_type = "number"
 
         try:
+            target = convert(expected)
 
-            if symbol == "!=":
-                return all(
+        except (TypeError, ValueError, OverflowError):
+            parser.error(f"Expected {expected_type}: {expression}")
+
+        def matches(tags):
+
+            values = tags.get(key)
+
+            # Missing fields never satisfy ordinary comparisons,
+            # including inequality.
+            if not values:
+                return False
+
+            try:
+
+                if symbol == "!=":
+                    return all(
+                        compare(convert(value), target)
+                        for value in values
+                    )
+
+                return any(
                     compare(convert(value), target)
                     for value in values
                 )
 
+            except (TypeError, ValueError, OverflowError):
+
+                # Malformed stored values do not satisfy typed
+                # comparisons. The auditor can report them later.
+                return False
+
+        return matches
+
+
+    # ------------------------------------------------------------
+    # Compile AND / OR groups once, before reading audio files.
+    #
+    # A B OR C D means:
+    # (A AND B) OR (C AND D)
+    # ------------------------------------------------------------
+
+    def compile_query(conditions):
+
+        groups = [[]]
+
+        for condition in conditions:
+
+            if condition == "OR":
+
+                if not groups[-1]:
+                    parser.error("Missing condition before OR")
+
+                groups.append([])
+
+            else:
+
+                groups[-1].append(
+                    compile_condition(condition)
+                )
+
+        if not groups[-1]:
+            parser.error("Missing condition after OR")
+
+        def matches(tags):
+
             return any(
-                compare(convert(value), target)
-                for value in values
+                all(condition(tags) for condition in group)
+                for group in groups
             )
 
-        except (TypeError, ValueError, OverflowError):
-
-            # Malformed stored values do not satisfy typed
-            # comparisons. The auditor can report them later.
-            return False
-
-    return matches
+        return matches
 
 
-# ------------------------------------------------------------
-# Compile AND / OR groups once, before reading audio files.
-#
-# A B OR C D means:
-# (A AND B) OR (C AND D)
-# ------------------------------------------------------------
+    reserved = {name.casefold() for name in standard}
 
-def compile_query(conditions):
+    for name, *conditions in args.playlists:
 
-    groups = [[]]
+        if name.lower().endswith(".m3u"):
+            name = name[:-4]
 
-    for condition in conditions:
+        if (
+            not name.strip()
+            or name.startswith(".")
+            or any(c in name for c in "/\r\n")
+            or name.casefold() in reserved
+        ):
+            parser.error(f"Invalid or duplicate playlist name: {name!r}")
 
-        if condition == "OR":
+        if not conditions:
+            parser.error(f"No conditions supplied for {name}")
 
-            if not groups[-1]:
-                parser.error("Missing condition before OR")
+        reserved.add(name.casefold())
 
-            groups.append([])
-
-        else:
-
-            groups[-1].append(
-                compile_condition(condition)
-            )
-
-    if not groups[-1]:
-        parser.error("Missing condition after OR")
-
-    def matches(tags):
-
-        return any(
-            all(condition(tags) for condition in group)
-            for group in groups
-        )
-
-    return matches
+        custom[name] = compile_query(conditions)
 
 
-reserved = {name.casefold() for name in standard}
+    # ------------------------------------------------------------
+    # Metadata abstraction
+    # ------------------------------------------------------------
 
-for name, *conditions in args.playlists:
+    def read_tags(path):
 
-    if name.lower().endswith(".m3u"):
-        name = name[:-4]
-
-    if (
-        not name.strip()
-        or name.startswith(".")
-        or any(c in name for c in "/\r\n")
-        or name.casefold() in reserved
-    ):
-        parser.error(f"Invalid or duplicate playlist name: {name!r}")
-
-    if not conditions:
-        parser.error(f"No conditions supplied for {name}")
-
-    reserved.add(name.casefold())
-
-    custom[name] = compile_query(conditions)
-
-
-# ------------------------------------------------------------
-# Metadata abstraction
-# ------------------------------------------------------------
-
-def read_tags(path):
-
-    audio = File(path)
-
-    if isinstance(audio, MP3):
-        prefix = "TXXX:"
-
-    elif isinstance(audio, MP4):
-        prefix = "----:com.apple.iTunes:"
-
-    elif isinstance(audio, (FLAC, OggVorbis, OggOpus)):
-        prefix = ""
-
-    else:
-        raise ValueError("Unsupported audio container")
-
-    tags = audio.tags
-
-    if tags is None:
-        return {}
-
-    result = {}
-
-    # A differently capitalized rating must not accidentally
-    # send an evaluated song back into the sorting queue.
-
-    if prefix:
-        canonical = prefix + LEVEL
-
-        for key in tags.keys():
-            if key != canonical and key.casefold() == canonical.casefold():
-                raise ValueError("Noncanonical FANGE_LEVEL field")
-
-    for key in fields:
-
-        values = tags.get(prefix + key)
-
-        if values is None:
-            continue
+        audio = File(path)
 
         if isinstance(audio, MP3):
-            values = values.text
+            prefix = "TXXX:"
 
         elif isinstance(audio, MP4):
-            values = [value.decode("utf-8") for value in values]
+            prefix = "----:com.apple.iTunes:"
 
-        result[key] = tuple(values)
-
-    # Reject malformed or ambiguous ratings.
-
-    rating = result.get(LEVEL)
-
-    if rating is not None and (
-        len(rating) != 1 or rating[0] not in ("0", "1", "2", "3", "4")
-    ):
-        raise ValueError(f"Invalid rating: {rating!r}")
-
-    return result
-
-
-def inspect(path):
-
-    if not path.lower().endswith(TAGGABLE):
-        return None, None
-
-    try:
-        return read_tags(path), None
-
-    except Exception as error:
-        return None, f"{type(error).__name__}: {error}"
-
-
-# ------------------------------------------------------------
-# Prepare inventory
-# ------------------------------------------------------------
-
-paths = []
-
-for raw in (work / "inventory").read_bytes().split(b"\0"):
-
-    path = os.fsdecode(raw)
-
-    if not path.lower().endswith(TAGGABLE + INVENTORY_ONLY):
-        continue
-
-    if "\n" in path or "\r" in path:
-        print(f"Invalid M3U filepath: {path!r}", file=sys.stderr)
-        continue
-
-    paths.append(path)
-
-if not paths:
-    sys.exit("No audio files found. Existing playlists untouched.")
-
-# Independent of worker completion order.
-paths.sort()
-
-jobs = min(args.jobs, len(paths))
-
-print(f"Audio files: {len(paths):,}")
-print(f"Workers:     {jobs}")
-print(f"Playlists:   {len(standard) + len(custom)}")
-print(flush=True)
-
-
-# ------------------------------------------------------------
-# Generate all playlists simultaneously
-# ------------------------------------------------------------
-
-errors = 0
-readable = 0
-unsupported = 0
-
-names = standard + list(custom)
-
-# Explicit fork context because the Python adapter runs from
-# a Bash heredoc on Linux.
-
-with get_context("fork").Pool(jobs) as pool, ExitStack() as stack:
-
-    output = {
-        name: stack.enter_context(
-            (work / f"{name}.m3u").open(
-                "w",
-                encoding="utf-8",
-                errors="surrogateescape"
-            )
-        )
-        for name in names
-    }
-
-    results = pool.imap(inspect, paths, chunksize=32)
-
-    for index, (path, result) in enumerate(zip(paths, results), 1):
-
-        tags, error = result
-
-        line = path + "\n"
-
-        if index % 5000 == 0:
-            print(f"  Processed {index:,} / {len(paths):,}", flush=True)
-
-        # Level 0 is the complete inventory.
-
-        output["Level_0"].write(line)
-
-        if error is not None:
-            print(f"{error} | {path}", file=sys.stderr)
-            errors += 1
-            continue
-
-        if tags is None:
-            unsupported += 1
-            continue
-
-        readable += 1
-
-        # Missing rating and explicit zero are different states.
-
-        if LEVEL not in tags:
-
-            output["Unsorted"].write(line)
+        elif isinstance(audio, (FLAC, OggVorbis, OggOpus)):
+            prefix = ""
 
         else:
+            raise ValueError("Unsupported audio container")
 
-            rating = int(tags[LEVEL][0])
+        tags = audio.tags
 
-            for n in range(1, rating + 1):
-                output[f"Level_{n}"].write(line)
+        if tags is None:
+            return {}
 
-        # Evaluate additional playlists independently.
+        result = {}
 
-        for name, matches in custom.items():
+        # A differently capitalized rating must not accidentally
+        # send an evaluated song back into the sorting queue.
 
-            if matches(tags):
-                output[name].write(line)
+        if prefix:
+            canonical = prefix + LEVEL
+
+            for key in tags.keys():
+                if key != canonical and key.casefold() == canonical.casefold():
+                    raise ValueError("Noncanonical FANGE_LEVEL field")
+
+        for key in fields:
+
+            values = tags.get(prefix + key)
+
+            if values is None:
+                continue
+
+            if isinstance(audio, MP3):
+                values = values.text
+
+            elif isinstance(audio, MP4):
+                values = [value.decode("utf-8") for value in values]
+
+            result[key] = tuple(values)
+
+        # Reject malformed or ambiguous ratings.
+
+        rating = result.get(LEVEL)
+
+        if rating is not None and (
+            len(rating) != 1 or rating[0] not in ("0", "1", "2", "3", "4")
+        ):
+            raise ValueError(f"Invalid rating: {rating!r}")
+
+        return result
 
 
-if errors and not readable:
-    sys.exit("All metadata reads failed. Existing playlists untouched.")
+    def inspect(path):
 
-print()
-print(f"Metadata errors:        {errors}")
-print(f"Inventory-only formats: {unsupported}")
-print()
+        if not path.lower().endswith(TAGGABLE):
+            return None, None
 
-PYTHON
+        try:
+            return read_tags(path), None
 
-# ------------------------------------------------------------
-# Import the rebuilt playlists into a player (optional)
-#
-# Audacious: one new, named playlist tab per generated .m3u,
-# filled via audtool --playlist-addurl (which expands the
-# .m3u). Quod Libet has no CLI playlist import, so native
-# .xspf playlists are written into its playlist directory.
-# ------------------------------------------------------------
+        except Exception as error:
+            return None, f"{type(error).__name__}: {error}"
 
-import_to_audacious() {
-    local playlist='' name='' count=''
 
-    command -v "$aud_bin" >/dev/null 2>&1 || {
-        printf 'fange-rebuild: audtool not found: %s (set FANGE_AUDTOOL_BIN)\n' "$aud_bin" >&2
-        return 1
-    }
+    # ------------------------------------------------------------
+    # Prepare inventory
+    # ------------------------------------------------------------
 
-    if ! count=$("$aud_bin" --number-of-playlists 2>/dev/null); then
-        printf 'fange-rebuild: Audacious is not running; start it first (the playlists are already generated in %s)\n' "$out" >&2
-        return 1
-    fi
-    [[ $count =~ ^[0-9]+$ ]] || count=0
+    paths = []
 
+    for raw in (work / "inventory").read_bytes().split(b"\0"):
+
+        path = os.fsdecode(raw)
+
+        if not path.lower().endswith(TAGGABLE + INVENTORY_ONLY):
+            continue
+
+        if "\n" in path or "\r" in path:
+            print(f"Invalid M3U filepath: {path!r}", file=sys.stderr)
+            continue
+
+        paths.append(path)
+
+    if not paths:
+        sys.exit("No audio files found. Existing playlists untouched.")
+
+    # Independent of worker completion order.
+    paths.sort()
+
+    jobs = min(args.jobs, len(paths))
+
+    print(f"Audio files: {len(paths):,}")
+    print(f"Workers:     {jobs}")
+    print(f"Playlists:   {len(standard) + len(custom)}")
+    print(flush=True)
+
+
+    # ------------------------------------------------------------
+    # Generate all playlists simultaneously
+    # ------------------------------------------------------------
+
+    errors = 0
+    readable = 0
+    unsupported = 0
+
+    names = standard + list(custom)
+
+    # Explicit fork context because the Python adapter runs from
+    # a Bash heredoc on Linux.
+
+    globals()["_GENERATE_INSPECT"] = inspect
+    with get_context("fork").Pool(jobs) as pool, ExitStack() as stack:
+
+        output = {
+            name: stack.enter_context(
+                (work / f"{name}.m3u").open(
+                    "w",
+                    encoding="utf-8",
+                    errors="surrogateescape"
+                )
+            )
+            for name in names
+        }
+
+        results = pool.imap(_inspect_worker, paths, chunksize=32)
+
+        for index, (path, result) in enumerate(zip(paths, results), 1):
+
+            tags, error = result
+
+            line = path + "\n"
+
+            if index % 5000 == 0:
+                print(f"  Processed {index:,} / {len(paths):,}", flush=True)
+
+            # Level 0 is the complete inventory.
+
+            output["Level_0"].write(line)
+
+            if error is not None:
+                print(f"{error} | {path}", file=sys.stderr)
+                errors += 1
+                continue
+
+            if tags is None:
+                unsupported += 1
+                continue
+
+            readable += 1
+
+            # Missing rating and explicit zero are different states.
+
+            if LEVEL not in tags:
+
+                output["Unsorted"].write(line)
+
+            else:
+
+                rating = int(tags[LEVEL][0])
+
+                for n in range(1, rating + 1):
+                    output[f"Level_{n}"].write(line)
+
+            # Evaluate additional playlists independently.
+
+            for name, matches in custom.items():
+
+                if matches(tags):
+                    output[name].write(line)
+
+
+    if errors and not readable:
+        sys.exit("All metadata reads failed. Existing playlists untouched.")
+
+    print()
+    print(f"Metadata errors:        {errors}")
+    print(f"Inventory-only formats: {unsupported}")
+    print()
+
+
+
+def write_xspf(ql_dir, playlists):
+    import os
+    import sys
+    import xml.etree.ElementTree as ET
+    from datetime import datetime
+    from pathlib import Path
+    from urllib.parse import quote_from_bytes
+
+    XSPF_NS = "http://xspf.org/ns/0/"
+    ET.register_namespace("", XSPF_NS)
+
+    ql_dir = Path(ql_dir)
+    date = datetime.now().isoformat()
+
+    for playlist in playlists:
+        m3u = Path(playlist)
+        name = m3u.name[:-4] if m3u.name.lower().endswith(".m3u") else m3u.stem
+
+        root = ET.Element("playlist", {"version": "1", "xmlns": XSPF_NS})
+        title = ET.SubElement(root, "title")
+        title.text = name
+        date_el = ET.SubElement(root, "date")
+        date_el.text = date
+        tracks = ET.SubElement(root, "trackList")
+
+        with m3u.open(encoding="utf-8", errors="surrogateescape") as f:
+            for raw in f:
+                path = raw.rstrip("\r\n")
+                if not path or path.startswith("#"):
+                    continue
+                if not os.path.isabs(path):
+                    path = os.path.join(str(m3u.parent), path)
+                track = ET.SubElement(tracks, "track")
+                location = ET.SubElement(track, "location")
+                location.text = "file://" + quote_from_bytes(os.fsencode(path))
+
+        tmp = ql_dir / f".fange-{os.getpid()}-{name}.xspf.tmp"
+        ET.ElementTree(root).write(tmp, encoding="utf-8", xml_declaration=True)
+        os.replace(tmp, ql_dir / f"{name}.xspf")
+        print(f"  {name}.xspf")
+
+
+def _devnull_run(argv):
+    return subprocess.run(argv, stdout=subprocess.DEVNULL,
+                          stderr=subprocess.DEVNULL)
+
+
+def import_to_audacious(aud_bin, installed_playlists, out, state):
+    if shutil.which(aud_bin) is None:
+        print(f"fange-rebuild: audtool not found: {aud_bin} "
+              "(set FANGE_AUDTOOL_BIN)", file=sys.stderr)
+        return False
+    proc = subprocess.run(
+        [aud_bin, "--number-of-playlists"], stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL, text=True)
+    if proc.returncode != 0:
+        print("fange-rebuild: Audacious is not running; start it "
+              f"first (the playlists are already generated in {out})",
+              file=sys.stderr)
+        return False
     # --select-displayed: the new tabs are built in the displayed
     # playlist area, so a playlist that is currently playing is
     # never disturbed. Restored to --select-playing below (and by
-    # the EXIT trap if anything fails in between).
-    "$aud_bin" --select-displayed >/dev/null 2>&1 || return 1
-    aud_selection_displayed=1
+    # main's cleanup if anything fails in between).
+    if _devnull_run([aud_bin, "--select-displayed"]).returncode != 0:
+        return False
+    state["aud_selection_displayed"] = True
+    print("Adding playlists to Audacious...")
+    for playlist in installed_playlists:
+        name = Path(playlist).name
+        if name.endswith(".m3u"):
+            name = name[:-4]
+        print(f"  {name}")
+        if _devnull_run([aud_bin, "--new-playlist"]).returncode != 0:
+            return False
+        if _devnull_run([aud_bin, "--set-current-playlist-name", name]).returncode != 0:
+            print(f"fange-rebuild: warning: could not name the "
+                  f"Audacious playlist {name}", file=sys.stderr)
+        if _devnull_run([aud_bin, "--playlist-addurl", playlist]).returncode != 0:
+            return False
+    _devnull_run([aud_bin, "--select-playing"])
+    state["aud_selection_displayed"] = False
+    return True
 
-    echo "Adding playlists to Audacious..."
 
-    for playlist in "${installed_playlists[@]}"; do
-        name=${playlist##*/}
-        name=${name%.m3u}
-        printf '  %s\n' "$name"
-        "$aud_bin" --new-playlist >/dev/null 2>&1 || return 1
-        "$aud_bin" --set-current-playlist-name "$name" >/dev/null 2>&1 ||
-            printf 'fange-rebuild: warning: could not name the Audacious playlist %s\n' "$name" >&2
-        "$aud_bin" --playlist-addurl "$playlist" >/dev/null 2>&1 || return 1
-    done
-
-    "$aud_bin" --select-playing >/dev/null 2>&1 || true
-    aud_selection_displayed=0
-}
-
-import_to_quodlibet() {
-    local ql_dir='' ql_status=''
-    local rc=0
-
-    command -v "$ql_bin" >/dev/null 2>&1 || {
-        printf 'fange-rebuild: Quod Libet not found: %s (set FANGE_QUODLIBET_BIN)\n' "$ql_bin" >&2
-        return 1
-    }
-
-    ql_dir="${FANGE_QUODLIBET_PLAYLIST_DIR:-}"
-    if [[ -z $ql_dir && -n ${QUODLIBET_USERDIR:-} ]]; then
-        ql_dir="$QUODLIBET_USERDIR/playlists"
-    fi
-    if [[ -z $ql_dir ]]; then
+def import_to_quodlibet(ql_bin, installed_playlists):
+    if shutil.which(ql_bin) is None:
+        print(f"fange-rebuild: Quod Libet not found: {ql_bin} "
+              "(set FANGE_QUODLIBET_BIN)", file=sys.stderr)
+        return False
+    ql_dir = get_config("FANGE_QUODLIBET_PLAYLIST_DIR") or ""
+    if not ql_dir and os.environ.get("QUODLIBET_USERDIR"):
+        ql_dir = str(Path(os.environ["QUODLIBET_USERDIR"]) / "playlists")
+    if not ql_dir:
         # Mirror Quod Libet's own user-dir logic (see
         # quodlibet.get_user_dir): $XDG_CONFIG_HOME/quodlibet,
         # falling back to ~/.quodlibet when only the latter exists.
-        local user_dir="${XDG_CONFIG_HOME:-$HOME/.config}/quodlibet"
-        if [[ ! -d $user_dir && -d $HOME/.quodlibet ]]; then
-            user_dir="$HOME/.quodlibet"
-        fi
-        ql_dir="$user_dir/playlists"
-    fi
-
-    mkdir -p -- "$ql_dir" || return 1
-
+        xdg = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+        user_dir = Path(xdg) / "quodlibet"
+        if not user_dir.is_dir() and (Path.home() / ".quodlibet").is_dir():
+            user_dir = Path.home() / ".quodlibet"
+        ql_dir = str(user_dir / "playlists")
+    try:
+        Path(ql_dir).mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return False
     # A running Quod Libet reads its playlist library only at
     # startup, so note whether a restart will be needed. The
-    # || true is load-bearing (see fange-sort): --status exits
-    # non-zero when Quod Libet is not running.
-    ql_status=$("$ql_bin" --status 2>/dev/null | awk 'NR == 1 { print $1 }') || true
+    # status probe exits non-zero when QL is not running; only
+    # what it printed matters.
+    ql_status = ""
+    status_out = subprocess.run(
+        [ql_bin, "--status"], stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL, text=True).stdout
+    if status_out:
+        words = status_out.split("\n")[0].split()
+        ql_status = words[0] if words else ""
+    print(f"Adding playlists to Quod Libet ({ql_dir})...")
+    try:
+        write_xspf(ql_dir, installed_playlists)
+    except Exception as error:
+        print(f"fange-rebuild: {error}", file=sys.stderr)
+        return False
+    if ql_status in ("playing", "paused"):
+        print("Note: Quod Libet is already running and will not "
+              "reload its playlists; restart it to see the "
+              "rebuilt playlists.")
+    return True
 
-    echo "Adding playlists to Quod Libet ($ql_dir)..."
 
-    python3 -X utf8 - "$ql_dir" "${installed_playlists[@]}" <<'PYEOF'
-import os
-import sys
-import xml.etree.ElementTree as ET
-from datetime import datetime
-from pathlib import Path
-from urllib.parse import quote_from_bytes
-
-XSPF_NS = "http://xspf.org/ns/0/"
-ET.register_namespace("", XSPF_NS)
-
-ql_dir = Path(sys.argv[1])
-date = datetime.now().isoformat()
-
-for playlist in sys.argv[2:]:
-    m3u = Path(playlist)
-    name = m3u.name[:-4] if m3u.name.lower().endswith(".m3u") else m3u.stem
-
-    root = ET.Element("playlist", {"version": "1", "xmlns": XSPF_NS})
-    title = ET.SubElement(root, "title")
-    title.text = name
-    date_el = ET.SubElement(root, "date")
-    date_el.text = date
-    tracks = ET.SubElement(root, "trackList")
-
-    with m3u.open(encoding="utf-8", errors="surrogateescape") as f:
-        for raw in f:
-            path = raw.rstrip("\r\n")
-            if not path or path.startswith("#"):
-                continue
-            if not os.path.isabs(path):
-                path = os.path.join(str(m3u.parent), path)
-            track = ET.SubElement(tracks, "track")
-            location = ET.SubElement(track, "location")
-            location.text = "file://" + quote_from_bytes(os.fsencode(path))
-
-    tmp = ql_dir / f".fange-{os.getpid()}-{name}.xspf.tmp"
-    ET.ElementTree(root).write(tmp, encoding="utf-8", xml_declaration=True)
-    os.replace(tmp, ql_dir / f"{name}.xspf")
-    print(f"  {name}.xspf")
-PYEOF
-    rc=$?
-
-    if (( rc != 0 )); then
-        return "$rc"
-    fi
-
-    if [[ $ql_status == playing || $ql_status == paused ]]; then
-        echo "Note: Quod Libet is already running and will not reload its playlists; restart it to see the rebuilt playlists."
-    fi
-}
-
-choose_import_player() {
+def choose_import_player(import_to):
     # An explicit --import-to / FANGE_REBUILD_IMPORT_TO wins;
     # otherwise ask, but only on a real terminal (piped runs
     # simply skip the import).
-    local answer=''
+    if import_to:
+        return import_to
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        return import_to
+    print("\nAdd all rebuilt playlists to a player now? "
+          "[A]udacious / [Q]uod Libet / [N]one: ", end="", flush=True)
+    answer = sys.stdin.readline()
+    answer = re.sub(r"\s+", "", answer.lower())
+    if answer in ("a", "audacious"):
+        return "audacious"
+    if answer in ("q", "ql", "quodlibet"):
+        return "quodlibet"
+    return "none"
 
-    [[ -n $import_to ]] && return 0
-    [[ -t 0 && -t 1 ]] || return 0
 
-    printf '\nAdd all rebuilt playlists to a player now? [A]udacious / [Q]uod Libet / [N]one: '
-    IFS= read -r answer || {
-        import_to=none
+def main(argv):
+    if argv and argv[0] in ("-h", "--help"):
+        print(USAGE)
         return 0
-    }
+    if not argv or argv[0].startswith("-"):
+        die(USAGE)
+    if not Path(argv[0]).is_dir():
+        die(f"Not a directory: {argv[0]}")
+    root = Path(argv[0]).resolve()
+    if str(root) == "/":
+        die("Refusing to scan filesystem root")
+    rest = argv[1:]
 
-    answer=${answer,,}
-    answer=${answer//[[:space:]]/}
+    # The config is always consulted: besides the playlist
+    # directory it may define the optional post-rebuild import
+    # target and the player binaries. A positional
+    # PLAYLIST_DIRECTORY still wins over FANGE_PLAYLIST_DIR.
+    if rest and not rest[0].startswith("-"):
+        out_arg = rest[0]
+        rest = rest[1:]
+    else:
+        out_arg = get_config("FANGE_PLAYLIST_DIR") \
+            or get_config("RFo") or ""
+        if not out_arg:
+            die("Playlist directory not specified. Pass "
+                "PLAYLIST_DIRECTORY or set FANGE_PLAYLIST_DIR.")
+    if not Path(out_arg).is_dir():
+        die(f"Invalid playlist directory: {out_arg}")
+    out = Path(out_arg).resolve()
 
-    case $answer in
-        a|audacious)       import_to=audacious ;;
-        q|ql|quodlibet)    import_to=quodlibet ;;
-        *)                 import_to=none ;;
-    esac
-}
+    # Optional import of the rebuilt playlists into a player.
+    # --import-to is a fange-rebuild option, so it is stripped
+    # here; everything else is passed to the generator.
+    import_to = (get_config("FANGE_REBUILD_IMPORT_TO") or "").lower()
+    rebuild_args = []
+    index = 0
+    while index < len(rest):
+        arg = rest[index]
+        if arg == "--import-to":
+            if index + 1 >= len(rest):
+                die("Missing value for --import-to")
+            import_to = rest[index + 1].lower()
+            index += 2
+        elif arg.startswith("--import-to="):
+            import_to = arg[len("--import-to="):].lower()
+            index += 1
+        else:
+            rebuild_args.append(arg)
+            index += 1
+    if import_to not in ("", "none", "audacious", "quodlibet"):
+        die(f"Invalid --import-to value: {import_to} "
+            "(expected audacious, quodlibet, or none)")
 
-# ------------------------------------------------------------
-# Install generated playlists
-#
-# Validate destinations before replacing anything.
-# Each replacement is an atomic filesystem rename.
-# ------------------------------------------------------------
+    ql_bin = get_config("FANGE_QUODLIBET_BIN") or "quodlibet"
+    aud_bin = get_config("FANGE_AUDTOOL_BIN") or "audtool"
+    state = {"aud_selection_displayed": False}
 
-generated=("$work"/*.m3u)
+    # Lock and temporary workspace
+    lock_fd = os.open(out / ".fange-playlists.lock",
+                      os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        die("Another playlist operation is running")
 
-for source in "${generated[@]}"; do
+    work = Path(tempfile.mkdtemp(prefix=".fange-build.", dir=out))
+    try:
+        # Filesystem inventory
+        print("Building filesystem inventory...")
 
-    destination="$out/${source##*/}"
+        def _walk_error(error):
+            raise error
 
-    [[ ! -L $destination ]] ||
-        die "Refusing to replace symbolic link: $destination"
+        inventory = []
+        try:
+            for dirpath, _dirs, filenames in os.walk(
+                    root, onerror=_walk_error):
+                for filename in filenames:
+                    if filename.startswith(".fange-tag."):
+                        continue
+                    inventory.append(os.path.join(dirpath, filename))
+        except OSError:
+            die("Filesystem traversal failed")
+        inventory.sort()
+        payload = b"\0".join(os.fsencode(p) for p in inventory)
+        (work / "inventory").write_bytes(
+            payload + b"\0" if payload else b"")
 
-    if [[ -e $destination ]]; then
+        # Parallel metadata reader and playlist generator.
+        # A persistent pool of Mutagen workers reads the
+        # collection; only the parent writes playlists.
+        generate(work, rebuild_args)
 
-        [[ -f $destination ]] ||
-            die "Invalid destination: $destination"
+        # Install generated playlists. Validate destinations
+        # before replacing anything; each replacement is an
+        # atomic filesystem rename.
+        generated = sorted(work.glob("*.m3u"))
+        for source in generated:
+            destination = out / source.name
+            if destination.is_symlink():
+                die(f"Refusing to replace symbolic link: {destination}")
+            if destination.exists():
+                if not destination.is_file():
+                    die(f"Invalid destination: {destination}")
+                os.chmod(source, destination.stat().st_mode & 0o7777)
 
-        chmod --reference="$destination" -- "$source"
+        print(f"{'Playlist':<32s} {'Tracks':>10s}")
+        print('-------------------------------------------')
 
-    fi
+        installed_playlists = []
+        for source in generated:
+            tracks = source.read_bytes().count(b"\n")
+            os.replace(source, out / source.name)
+            installed_playlists.append(str(out / source.name))
+            print(f"{source.name:<32s} {tracks:>10d}")
 
-done
+        print()
+        print(f"Playlists generated in: {out}")
 
-printf '%-32s %10s\n' "Playlist" "Tracks"
-printf '%s\n' '-------------------------------------------'
+        import_to = choose_import_player(import_to)
+        if import_to == "audacious":
+            if not import_to_audacious(aud_bin, installed_playlists,
+                                       out, state):
+                return 1
+        elif import_to == "quodlibet":
+            if not import_to_quodlibet(ql_bin, installed_playlists):
+                return 1
+        return 0
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+        if state.get("aud_selection_displayed"):
+            _devnull_run([aud_bin, "--select-playing"])
+        os.close(lock_fd)
 
-installed_playlists=()
 
-for source in "${generated[@]}"; do
-
-    name=${source##*/}
-
-    tracks=$(wc -l < "$source")
-
-    mv -fT -- "$source" "$out/$name"
-
-    installed_playlists+=("$out/$name")
-
-    printf '%-32s %10d\n' "$name" "$tracks"
-
-done
-
-echo
-echo "Playlists generated in: $out"
-
-choose_import_player
-
-case $import_to in
-    audacious)
-        import_to_audacious || exit 1
-        ;;
-    quodlibet)
-        import_to_quodlibet || exit 1
-        ;;
-esac
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

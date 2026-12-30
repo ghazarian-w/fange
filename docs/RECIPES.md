@@ -855,7 +855,7 @@ complete history of ratings.
 
 Historical ratings may share an arbitrary baseline date.
 
-A track returned to Unsorted through fange-unsort retains its date.
+A track returned to Unsorted by removing its level (`fange-tag --playlist ... unset FANGE_LEVEL`) retains its date.
 
 Include a rating-presence condition when selecting currently
 evaluated music.
@@ -928,8 +928,8 @@ fange-rebuild "$MUSIC" "$LISTS" --jobs 12 \
 
 ## Since a chosen baseline date
 
-Replace the example date with the actual baseline date used
-during enrichment (see the Manual, `fange-enrich --stamp-rated`).
+Replace the example date with the actual baseline date that
+was stamped (see the Manual, §5.8).
 
 ```bash
 baseline="2026-01-01"
@@ -1037,7 +1037,7 @@ fange-rebuild "$MUSIC" "$LISTS" --jobs 12 \
 If the selection genuinely warrants reevaluation, remove those ratings:
 
 ```bash
-fange-unsort "$LISTS/Reevaluate.m3u"
+fange-tag --playlist "$LISTS/Reevaluate.m3u" unset FANGE_LEVEL
 ```
 
 Then regenerate the standard playlists:

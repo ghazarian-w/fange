@@ -2,7 +2,7 @@
 # Copy to ~/.config/fange/config (or point FANGE_CONFIG at another file).
 # All values can also be set as environment variables or overridden via CLI flags.
 
-# Default directory containing M3U playlists (used by fange-rate, fange-rebuild, fange-migrate)
+# Default directory containing M3U playlists (used by fange-sort, fange-rebuild)
 # FANGE_PLAYLIST_DIR="$HOME/Music/playlists"
 
 # Default music library directory (used by fange-repair)
@@ -10,13 +10,6 @@
 
 # Default backup directory for destructive operations (used by fange-repair)
 # FANGE_BACKUP_DIR="$HOME/.local/share/fange/backups"
-
-# Colon-separated legacy/remote path prefixes to strip when matching CSV entries
-# (used by fange-enrich and fange-repair)
-# FANGE_OLD_ROOTS="/mnt/old-server/Music/:/media/archive/Music/"
-
-# Colon-separated CSV files to update during fange-repair
-# FANGE_CSV_FILES="$HOME/results.csv:$HOME/review.csv"
 
 # --- Player front-end (fange-sort) ---
 # Which player to drive when no --from-quodlibet/--from-audacious

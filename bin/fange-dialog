@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Fange GTK rating dialog.
 
-Standalone prompt used by fange-quodlibet dialog (song-end) mode.
+Standalone prompt used by fange-sort's dialog (song-end) mode.
 Multiple independent radio groups (Niveau / Voix / Energie) with
 single-character keyboard shortcuts that also move the visible
 radio buttons, mouse support, and buttons for the legacy special

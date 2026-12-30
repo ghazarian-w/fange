@@ -76,11 +76,9 @@ Key variables:
 
 | Variable | Used by | Meaning |
 |---|---|---|
-| `FANGE_PLAYLIST_DIR` | `fange-rate`, `fange-rebuild` | Directory of the generated `.m3u` files (must exist) |
+| `FANGE_PLAYLIST_DIR` | `fange-sort`, `fange-rebuild` | Directory of the generated `.m3u` files (must exist) |
 | `FANGE_MUSIC_DIR` | `fange-audit`, `fange-repair` | Default music library directory |
 | `FANGE_BACKUP_DIR` | `fange-repair` | Where replaced originals are kept |
-| `FANGE_OLD_ROOTS` | `fange-enrich`, `fange-repair` | Colon-separated old path prefixes in CSVs, replaced by the local music dir |
-| `FANGE_CSV_FILES` | `fange-repair --retry-voices` | Colon-separated Essentia CSVs |
 | `FANGE_PLAYER` | `fange-sort` | `quodlibet` or `audacious` (default: auto-detect) |
 | `FANGE_REBUILD_IMPORT_TO` | `fange-rebuild` | `audacious`, `quodlibet`, or unset (ask interactively) |
 | `FANGE_SORTED_CREDIT_SECONDS` | `fange-sort` | Seconds credited per sorted/deleted song (default: 30; empty disables) |
@@ -211,6 +209,12 @@ fange-sort --from-audacious --dialog --song-ended
   song-end event ever fires. With `--song-ended` and no
   `--target`, the script goes back one song so the ended song
   loops while the dialog is open.
+- Quod Libet song-end prompting comes from the bundled event
+  plugin `plugins/quodlibet/fange_sort.py`: copy or symlink it
+  into `~/.config/quodlibet/plugins/` and enable "Fange Sort
+  (rate on song end)". When a track ends it launches the
+  dialog mode above, pinned to that track. (Requires
+  `fange-sort` on `PATH`, or set `FANGE_SORT_BIN`.)
 
 ## 5.2. `fange-tag` — single-file tag access
 
@@ -225,44 +229,69 @@ Exit statuses: `0` success, `2` validation/metadata error, `3`
 field absent (`get`). It never updates playlists, never
 re-encodes audio, and refuses to replace or remove an existing
 `FANGE_ID`. A successful change may replace the file (new
-inode) — that is normal. For ratings, prefer `fange-rate` or
-`fange-sort` over setting `FANGE_LEVEL` directly.
+inode) — that is normal. For ratings, prefer `fange-sort` over
+setting `FANGE_LEVEL` directly.
 
-## 5.3. `fange-identify` — assign UUIDs
+Bulk mode (see also 5.8): files may come from `--playlist
+M3U` or `--files-from LIST` (`-` = stdin, one path per line)
+instead of positional arguments; `--jobs N`, `--dry-run` and
+`--ensure-id` may appear before or after the operation, and
+everything after `--` is keys/values. A key containing `*` is
+a pattern expanded against the fields present on each file —
+never removing `FANGE_ID`. Bulk runs print a one-line summary
+on stderr and exit 2 if any file failed.
+
+## 5.3. `fange-tag --ensure-id` — assign UUIDs
+
+Whole-library stamping normally happens by itself:
+`fange-repair --apply` and `fange-essentia --scan --apply`
+stamp a fresh UUID on files missing a `FANGE_ID` during their
+scan (dry runs only count them; existing UUIDs are always
+preserved; `fange-audit` stays read-only and reports
+duplicates afterwards).
+
+For a one-off batch, stamp UUIDs with `fange-tag --ensure-id`.
+It rides along with a real `set` (it is rejected for `get`,
+and a `set` needs at least one key/value pair):
 
 ```bash
-fange-identify "$MUSIC"            # dry run (default)
-fange-identify --apply "$MUSIC"
+fange-tag --playlist "$LISTS/Unsorted.m3u" --dry-run     set --ensure-id -- FANGE_EVALUATED_DATE "$(date +%F)"
+# drop --dry-run to write
 ```
 
-Existing valid UUIDs are preserved; missing ones get fresh
-random UUIDs; invalid values and duplicates within the scanned
-tree are reported. Copying an identified file copies its UUID —
-run `fange-audit` afterwards to catch duplicates.
+Copying an identified file copies its UUID — run
+`fange-audit` afterwards to catch duplicates.
 
-## 5.4. `fange-rate` — evaluate one track
+## 5.4. Rating one track by hand
+
+Prefer `fange-sort` (5.1): its hotkey/dialog modes write
+`FANGE_LEVEL`, today's `FANGE_EVALUATED_DATE` and (if missing)
+`FANGE_ID` in one protected write, then update the six
+standard playlists. The standard playlists must already exist
+(run `fange-rebuild` first). Only the standard playlists are
+updated — custom playlists need a rebuild. Silent on success;
+safe to retry.
+
+Manual equivalent with `fange-tag` — tags only; the playlists
+catch up at the next rebuild:
 
 ```bash
-fange-rate "$song" 4
-fange-rate "$song" 0 "$LISTS"
+fange-tag set "$song" --ensure-id \
+    FANGE_LEVEL 4 FANGE_EVALUATED_DATE "$(date +%F)"
+fange-rebuild "$MUSIC" "$LISTS" --jobs 12
 ```
 
-Writes `FANGE_LEVEL`, today's `FANGE_EVALUATED_DATE` and (if
-missing) `FANGE_ID` in one protected write, then updates the
-six standard playlists. The standard playlists must already
-exist (run `fange-rebuild` first). Only the standard playlists
-are updated — custom playlists need a rebuild. Silent on
-success; safe to retry.
-
-## 5.5. `fange-unsort` — return tracks to the backlog
+## 5.5. `fange-tag` — return tracks to the backlog
 
 ```bash
-fange-unsort "$LISTS/Reevaluate.m3u"
+fange-tag --playlist "$LISTS/Reevaluate.m3u" unset FANGE_LEVEL
 fange-rebuild "$MUSIC" "$LISTS" --jobs 12
 ```
 
 Removes only `FANGE_LEVEL` from each listed track. The date,
-UUID, voice/energy/context tags stay.
+UUID, voice/energy tags stay. (Returning tracks wholesale —
+every Fange field except the protected `FANGE_ID` — is the
+pattern form, see 5.10.)
 
 ## 5.6. `fange-rebuild` — regenerate playlists
 
@@ -311,29 +340,34 @@ Level 3+, and for Level 4. Exit `0` = clean, `1` = findings,
 `2` = bad arguments. It reads the files, not the generated
 playlists.
 
-## 5.8. `fange-enrich` — bulk imports
+## 5.8. `fange-tag` — bulk stamps
+
+Bulk mode processes many files in one program start
+(parallel with `--jobs`), taking files from positional
+arguments, an `.m3u` playlist (`--playlist`) or a
+one-path-per-line list (`--files-from FILE`, `-` = stdin).
+Everything after `--` is keys/values; options may also follow
+the files. A key containing `*` is a pattern expanded against
+the fields present on each file. Bulk runs print a one-line
+summary on stderr and exit 2 if any file failed:
 
 ```bash
-fange-enrich "$MUSIC" \
-    --voices ~/results.csv ~/review_vggish.csv --apply
+# Baseline EVALUATED_DATE on every rated track (the Level_0..4
+# playlists hold exactly the rated tracks):
+cat "$LISTS"/Level_*.m3u | fange-tag --files-from - \
+    set -- FANGE_EVALUATED_DATE 2026-01-01
 
-fange-enrich "$MUSIC" --stamp-rated 2026-01-01 --apply
+# Preview, then apply, a bulk change on one playlist:
+fange-tag --playlist "$LISTS/SomeList.m3u" --dry-run \
+    set -- FANGE_ENERGY medium
+fange-tag --playlist "$LISTS/SomeList.m3u" --jobs 12 \
+    set -- FANGE_ENERGY medium
 ```
 
-Dry run unless `--apply`. At least one of `--stamp-rated` /
-`--voices` is required. CSV paths are translated through
-`FANGE_OLD_ROOTS` (colon-separated, in the config):
-`/old/results/...` becomes `$MUSIC/...`. Required columns —
-original CSV: `classification`, `mean_voice_score`,
-`p90_voice_score`, `path`; VGGish CSV: `classification`,
-`vggish_mean_voice_score`, `vggish_p90_voice_score`, `path`.
-
-Precedence: `vocal`/`instrumental` in pass 1 wins with the
-original scores; if pass 1 says `review`, pass 2 decides with
-the VGGish scores. `FANGE_VOCAL_BOOL` is only initialized when
-absent — your corrections are never overwritten. `--stamp-rated`
-***replaces*** existing dates (Level 0 included, unrated
-excluded): use it once to set a baseline, not in routine imports.
+CSV voice imports from the retired `fange-enrich` are gone:
+automatic voice/energy scores now come from `fange-essentia`
+(5.8b), written only when absent, so dialog/`fange-tag`
+corrections are never overwritten by it.
 
 ## 5.8b. `fange-essentia` — automatic energy/mood/voice classification
 
@@ -419,7 +453,11 @@ and tag passes against known tracks are nearly free). Pass
 analyze those; after moving the library, one `--scan`
 re-matches everything by `FANGE_ID`. Long phases stay
 verbose: a progress line (count, rate, ETA) at least every
-10 seconds, so a run is never silently chewing away.
+10 seconds, so a run is never silently chewing away. With
+`--apply`, a `--scan` also stamps a fresh `FANGE_ID` on
+discovered files that lack one (dry runs only count them);
+cache-mode runs never stamp, and existing UUIDs are always
+preserved.
 
 ## 5.9. `fange-repair` — fix new acquisitions
 
@@ -435,21 +473,29 @@ receives — it cannot restore what a previous lossy encode
 discarded). Invalid UTF-8 filename bytes are reinterpreted as
 CP1252. Replaced originals go to `FANGE_BACKUP_DIR`
 (default `~/.local/share/fange/backups`, timestamped subdir).
-`--retry-voices` re-runs enrichment for repaired files and
-requires the real collection plus `FANGE_CSV_FILES`.
+During the scan, files missing a `FANGE_ID` are counted in
+the report and stamped with a fresh UUID on `--apply`
+(existing UUIDs are preserved); a dry run changes nothing.
 
-## 5.10. `fange-sanitize` — strip Fange tags from copies
+## 5.10. `fange-tag` — strip Fange tags from copies
 
 ```bash
-fange-sanitize ~/MusicToShare                 # inspect
-fange-sanitize ~/MusicToShare --apply --jobs 12
-fange-sanitize ~/MusicToShare                 # verify: 0 fields, 0 problems
+find ~/MusicToShare -type f \
+    \( -iname '*.flac' -o -iname '*.mp3' -o -iname '*.ogg' \
+       -o -iname '*.oga' -o -iname '*.opus' -o -iname '*.m4a' \) \
+    -print \
+  | fange-tag --files-from - --dry-run unset -- 'FANGE_*'
+# preview first; drop --dry-run to write, then re-run to verify
+# that nothing is left to remove
 ```
 
-Removes **every** `FANGE_*` field, UUID included, from
-supported files; clean files are not rewritten and no backup
-is made. Make independent copies first (never hard links). It
-does not touch filenames, conventional tags, playlists or CSVs.
+The `FANGE_*` pattern removes every Fange field present on
+each file — except `FANGE_ID`, which the tag layer refuses to
+remove or replace (a shared copy therefore keeps its UUID;
+run `fange-audit` if such copies ever come back into the
+library). No backup is made: work on independent copies
+(never hard links). Filenames, conventional tags, playlists
+and CSVs are not touched.
 
 The one-time migration tools (`fange-migrate`,
 `fange-migrate-tags`) are archived under `legacy/` and are not
@@ -477,16 +523,16 @@ batch="$HOME/TEMP"
 fange-repair "$batch"
 fange-repair "$batch" --apply
 # ...fix conventional tags (Picard etc.), split CUE albums...
-fange-identify --apply "$batch"
 
 # move the prepared files into "$MUSIC", then:
 fange-audit "$MUSIC" --jobs 12
 fange-rebuild "$MUSIC" "$LISTS" --jobs 12
 ```
 
-Optional voice analysis (`fange-enrich --voices ...`) can
-happen before or after the move; it is not required to start
-evaluating.
+The `fange-repair --apply` above also stamps missing
+`FANGE_ID`s on the batch. Optional automatic voice/energy
+analysis (`fange-essentia`, 5.8b) can happen before or after
+the move; it is not required to start evaluating.
 
 ## 6.3. Reorganizing files
 
@@ -515,9 +561,11 @@ Rebuild afterwards so custom playlists pick the change up.
 
 ```bash
 cp -r "$MUSIC/SomeAlbum" ~/MusicToShare
-fange-sanitize ~/MusicToShare
-fange-sanitize ~/MusicToShare --apply
-fange-sanitize ~/MusicToShare
+find ~/MusicToShare -type f \
+    \( -iname '*.flac' -o -iname '*.mp3' -o -iname '*.ogg' \
+       -o -iname '*.oga' -o -iname '*.opus' -o -iname '*.m4a' \) \
+    -print | fange-tag --files-from - unset -- 'FANGE_*'
+# (keeps FANGE_ID — see 5.10)
 ```
 
 ---
@@ -532,8 +580,9 @@ fange-tag get "$song" FANGE_LEVEL
 echo $?
 ```
 
-Causes: never rated, `fange-unsort`, an editor dropped the
-field, or an older untagged copy replaced the file.
+Causes: never rated, level removed by hand
+(`fange-tag unset FANGE_LEVEL`), an editor dropped the field,
+or an older untagged copy replaced the file.
 
 **In `Level_0` but not in `Unsorted`.** Either it has an
 explicit rating (including 0) or it is unreadable/malformed.
@@ -561,10 +610,6 @@ to guess.
 
 **Refusing legacy ID3 conversion / Cannot sync to MPEG frame.**
 Run `fange-repair` on the containing directory.
-
-**Voice CSV rows do not match local files.** Check
-`FANGE_OLD_ROOTS`, the relative hierarchy, capitalization and
-extension changes. Matching is by translated path, not UUID.
 
 **Partial failure.** Bulk tools report per-file problems on
 stderr and keep going; a nonzero exit does not mean nothing

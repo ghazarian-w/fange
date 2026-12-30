@@ -423,7 +423,7 @@ def register(result):
     levels[level] += 1
 
     # An unsorted track may legitimately retain an old date
-    # following a fange-unsort operation.
+    # following removal of its level (e.g. a fange-tag unset).
 
     if level == "unrated":
 

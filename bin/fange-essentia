@@ -24,9 +24,8 @@ no cache yet). The cache is updated even in dry-run mode;
 --refresh forces re-analysis of the known tracks.
 
 Voice presence comes from Essentia's voice_instrumental
-classifier, written into the same FANGE_VOCAL_* fields that
-fange-enrich uses (source "essentia"), so existing voice
-playlists work off either producer.
+classifier, written into the FANGE_VOCAL_* fields with source
+"essentia".
 
 Requires: pip install essentia-tensorflow (energy-only with
 plain 'essentia'), plus the model .pb files if mood/voice
@@ -49,6 +48,7 @@ import signal
 import subprocess
 import sys
 import time
+import uuid
 
 from collections import Counter
 from multiprocessing import Pool, get_context
@@ -858,10 +858,10 @@ def desired_tags(get, row):
         if args.force or get("FANGE_DANCEABILITY_SCORE") is None:
             changes["FANGE_DANCEABILITY_SCORE"] = f"{danceability:.3f}"
 
-    # Voice presence, in the same fields fange-enrich uses.
-    # Written as one set (score + source + class), gated on the
-    # score being absent, so a VGGish-derived score is never
-    # mixed with an Essentia source label.
+    # Voice presence (the FANGE_VOCAL_* fields), written as one
+    # set (score + source + class) gated on the score being
+    # absent, so a score from another source is never mixed
+    # with an Essentia source label.
     if use_voice:
         voice_mean = parse_probability(row.get("voice_mean"))
         voice_p90 = parse_probability(row.get("voice_p90"))
@@ -931,6 +931,21 @@ def file_identifier(path):
         return None
 
 
+def stamp_identifier(path):
+    """Assign a fresh FANGE_ID if the file still has none
+    (checked inside the protected write); return its UUID."""
+    new_id = str(uuid.uuid4())
+    assigned = {}
+
+    def request(get):
+        current = get("FANGE_ID")
+        assigned["id"] = current or new_id
+        return {"FANGE_ID": assigned["id"]}
+
+    update(path, request)
+    return assigned["id"]
+
+
 def row_complete(row):
     """Features present for everything the current flags need.
     Freshness (size/mtime) is deliberately not checked here:
@@ -976,8 +991,18 @@ if scan_mode:
 
         # Only now (cache miss by path) pay for reading FANGE_ID:
         # library files that moved keep valid features under
-        # their ID.
+        # their ID. A file without one gets a fresh UUID stamped
+        # (--apply only): scanning is library upkeep, and ID
+        # keys stay valid across moves and our own tag writes.
         identifier = None if args.refresh else file_identifier(path)
+        if identifier is None and not args.refresh:
+            stats["missing_ids"] += 1
+            if args.apply:
+                try:
+                    identifier = stamp_identifier(path)
+                    stats["ids_stamped"] += 1
+                except Exception as error:
+                    problem(f"ID STAMP ERROR | {path} | {error}")
         key = id_key(identifier) if identifier else path_key(path)
         row = cache.get(key) if not args.refresh else None
         if row_usable(row, stat_result):
@@ -1210,6 +1235,9 @@ label = "Files discovered:" if scan_mode else "Tracks in cache:"
 print(f"{label:<26s}{stats['discovered']:9,d}")
 print(f"Analyzed this run:        {stats['analyzed']:9,d}")
 print(f"Loaded from cache:        {stats['from_cache']:9,d}")
+if stats["missing_ids"]:
+    print(f"Files without FANGE_ID:   {stats['missing_ids']:9,d}")
+    print(f"IDs stamped:              {stats['ids_stamped']:9,d}")
 print(f"Files requiring changes:  {stats['changed']:9,d}")
 print(f"Files already correct:    {stats['unchanged']:9,d}")
 print(f"Analysis failures:        {stats['analysis_failed']:9,d}")

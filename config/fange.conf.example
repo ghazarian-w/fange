@@ -46,3 +46,16 @@ FANGE_SORTED_CREDIT_SECONDS="30"
 # FANGE_REBUILD_IMPORT_TO="audacious"
 # FANGE_QUODLIBET_BIN="quodlibet"
 # FANGE_QUODLIBET_PLAYLIST_DIR="$HOME/.config/quodlibet/playlists"
+#
+# --- Automatic classification (fange-essentia, optional) ---
+# Energy thresholds in LUFS (maximum short-term loudness): at/below
+# the low value = "low", at/above the high value = "high", between
+# = "medium". CLI flags --energy-low/--energy-high override these.
+# FANGE_ENERGY_LOW_LUFS="-21"
+# FANGE_ENERGY_HIGH_LUFS="-12"
+# Minimum mood probability for the derived FANGE_MOOD tag.
+# FANGE_MOOD_MIN_PROB="0.5"
+# Directory holding the Essentia model .pb files.
+# FANGE_ESSENTIA_MODELS_DIR="$HOME/.local/share/fange/essentia-models"
+# Feature cache CSV (default: $FANGE_STATE_DIR/essentia-features.csv).
+# FANGE_ESSENTIA_CACHE="$HOME/.local/state/fange/essentia-features.csv"

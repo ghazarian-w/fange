@@ -559,11 +559,57 @@ fange-rebuild "$MUSIC" "$LISTS" --jobs 12 \
 Scores from different models may not be calibrated identically.
 Add a FANGE_VOCAL_SOURCE condition when comparing a specific model.
 
+## Automatic energy and mood analysis
+
+`fange-essentia` (Manual 5.8b) derives `FANGE_ENERGY` from the
+maximum short-term loudness (the raw LUFS value lands in
+`FANGE_ENERGY_MAX_SCORE`), mood probabilities from Essentia
+classifiers into `FANGE_MOOD_<MOOD>_SCORE`, a derived
+`FANGE_MOOD`, and `FANGE_DANCEABILITY_SCORE`. It never
+overwrites your values: energies you set in the dialog and mood
+corrections are preserved. `--force` re-derives deliberately
+(after a threshold change, for example). Raw features are
+cached, so re-runs and threshold changes do not re-decode the
+library:
+
+```bash
+fange-essentia "$MUSIC" --limit 3000      # sample first: loudness percentiles
+# adjust FANGE_ENERGY_LOW_LUFS / FANGE_ENERGY_HIGH_LUFS in the config
+fange-essentia "$MUSIC" --apply           # then the whole library
+```
+
+The automatic scores can drive playlists directly, without
+relying on the derived label — handy while your own mood
+vocabulary is still settling:
+
+```bash
+fange-rebuild "$MUSIC" "$LISTS" --jobs 12 \
+    --list PartyEnergy \
+        'FANGE_MOOD_PARTY_SCORE>=0.7' \
+        'FANGE_ENERGY=high' \
+    --list SadQuiet \
+        'FANGE_MOOD_SAD_SCORE>=0.7' \
+        'FANGE_ENERGY=low' \
+    --list Danceable \
+        'FANGE_DANCEABILITY_SCORE>=0.8' \
+    --list LoudButRelaxed \
+        'FANGE_ENERGY_MAX_SCORE>=-9' \
+        'FANGE_MOOD=relaxed'
+```
+
+The last list is a consistency check: tracks labeled `relaxed`
+whose measured peak loudness is very high — exactly the kind
+of inconsistency that surfaces when listening to a mood
+playlist. Correct those in the dialog; your corrections are
+never overwritten by the automatic pass.
+
 ---
 
 # 7. Mood classifications
 
-These recipes become useful as FANGE_MOOD is populated.
+These recipes become useful as `FANGE_MOOD` is populated —
+by hand, or automatically with `fange-essentia` (see
+"Automatic energy and mood analysis" above).
 
 Mood vocabulary is personal and unrestricted.
 

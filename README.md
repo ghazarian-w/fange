@@ -55,6 +55,7 @@ Ensure `~/.local/bin` (or your chosen `$PREFIX/bin`) is on your `PATH`.
 | `fange-identify` | Assign persistent `FANGE_ID` UUIDs to audio files missing one |
 | `fange-audit` | Read-only inspection and validation of embedded `FANGE_*` metadata |
 | `fange-enrich` | Bulk-apply metadata (e.g. evaluation dates, vocal scores) from CSV/options |
+| `fange-essentia` | Automatic energy/mood classification with Essentia (optional dependency): energy from maximum loudness, mood/danceability scores |
 | `fange-repair` | Repair and reconcile library metadata issues |
 | `fange-sanitize` | Strip `FANGE_*` metadata from disposable copies of music files |
 | `fange-sort` | Player-independent front-end (Quod Libet + Audacious, one shortcut set): rate/delete the playing song and advance (replaces the legacy Audacious script) |

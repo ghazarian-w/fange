@@ -35,6 +35,7 @@ old paths. Rebuild playlists after reorganizing the collection.
 GNU/Linux with Bash, GNU coreutils, findutils, Python 3 and
 Mutagen. `ffmpeg`/`ffprobe` are only needed by `fange-repair`;
 the GTK dialog (`fange-dialog`) needs Python GObject bindings.
+`fange-essentia` optionally uses Essentia (see section 5.8b).
 
 ```bash
 # Arch Linux
@@ -131,8 +132,11 @@ nonempty, single-line strings. User-defined fields are allowed.
 | `FANGE_VOCAL_SCORE`, `FANGE_VOCAL_P90_SCORE` | Automatic voice scores |
 | `FANGE_VOCAL_SOURCE` | `original` or `vggish` |
 | `FANGE_VOCAL_AUTO_CLASS` | `vocal`, `instrumental`, or `review` |
-| `FANGE_MOOD`, `FANGE_CONTEXT` | Free-text personal labels |
+| `FANGE_MOOD` | Mood label: `happy` / `sad` / `aggressive` / `relaxed` / `party` (personal, or derived by `fange-essentia`) |
+| `FANGE_CONTEXT` | Free-text personal listening-context label |
 | `FANGE_ENERGY` | Energy label, e.g. `low` / `medium` / `high` |
+| `FANGE_ENERGY_MAX_SCORE` | Measured maximum short-term loudness (LUFS) behind `FANGE_ENERGY` |
+| `FANGE_MOOD_<MOOD>_SCORE`, `FANGE_DANCEABILITY_SCORE` | Automatic mood/danceability probabilities 0–1 (`fange-essentia`) |
 
 Validation: `_BOOL` fields must be `true`/`false`, `_SCORE`
 fields must be finite numbers, and `FANGE_EVALUATED_DATE` must
@@ -330,6 +334,63 @@ the VGGish scores. `FANGE_VOCAL_BOOL` is only initialized when
 absent — your corrections are never overwritten. `--stamp-rated`
 ***replaces*** existing dates (Level 0 included, unrated
 excluded): use it once to set a baseline, not in routine imports.
+
+## 5.8b. `fange-essentia` — automatic energy/mood classification
+
+Optional; needs Essentia (not in the dependency list above):
+
+```bash
+pip install essentia-tensorflow   # energy + mood
+pip install essentia              # energy only (--no-mood)
+
+# Mood models, once, into the default models directory:
+mkdir -p ~/.local/share/fange/essentia-models
+cd ~/.local/share/fange/essentia-models
+for task in mood_happy mood_sad mood_aggressive mood_relaxed mood_party danceability; do
+    wget https://essentia.upf.edu/models/classifiers/$task/$task-musicnn-msd-1.pb
+done
+```
+
+If Essentia lives in a virtualenv that the `fange-essentia`
+shebang does not pick up, run it with that venv's python:
+`~/.local/share/fange/venv/bin/python ~/bin/fange-essentia ...`.
+
+```bash
+fange-essentia "$MUSIC" --limit 2000   # spread-out sample first (dry run)
+fange-essentia "$MUSIC"                # energy + mood (dry run)
+fange-essentia "$MUSIC" --apply        # energy + mood
+fange-essentia "$MUSIC" --no-mood --apply
+```
+
+Energy is the maximum 3-second EBUR128 loudness — "how high does
+the maximum go" — mapped to `low`/`medium`/`high` by
+`FANGE_ENERGY_LOW_LUFS` / `FANGE_ENERGY_HIGH_LUFS` (defaults
+-21/-12 LUFS). The raw value is kept in `FANGE_ENERGY_MAX_SCORE`.
+Every run prints the loudness distribution percentiles: analyze
+a `--limit` sample first, pick thresholds from the percentiles,
+set them in the config, then run the whole library. Re-deriving
+energies after a threshold change needs no re-analysis — just
+re-run with `--force`.
+
+Mood probabilities from five binary MusiCNN classifiers
+(happy, sad, aggressive, relaxed, party) plus danceability are
+stored as `FANGE_MOOD_<MOOD>_SCORE` and
+`FANGE_DANCEABILITY_SCORE` (0-1); `FANGE_MOOD` receives the most
+probable mood when it reaches `--mood-min-prob` (default 0.5).
+The scores work directly in `fange-rebuild --list` numeric
+conditions, e.g. `FANGE_MOOD_PARTY_SCORE>=0.7` or
+`FANGE_ENERGY_MAX_SCORE>=-14`.
+
+Existing values are never overwritten unless `--force` (which
+also overwrites energy values set in the dialog — use it
+deliberately). Raw features are cached in
+`$FANGE_STATE_DIR/essentia-features.csv` (keyed by `FANGE_ID`,
+else path+size+mtime) and updated even in dry runs, so re-runs
+and threshold changes do not re-decode the library; `--refresh`
+forces re-analysis. Silent or undecodable files are reported
+and left untagged. `FANGE_CONTEXT` is not classified: from
+audio alone there is no listening-context signal beyond
+party/danceability.
 
 ## 5.9. `fange-repair` — fix new acquisitions
 

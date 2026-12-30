@@ -1,0 +1,723 @@
+#!/usr/bin/env python3
+"""Automatic energy/mood classification of a music library with Essentia.
+
+Energy comes from loudness analysis: the maximum short-term (3 s)
+EBUR128 loudness of each track, mapped to the same low/medium/high
+scale the sorting dialog uses -- "how high does the maximum go".
+
+Mood comes from five binary MusiCNN classifiers (happy, sad,
+aggressive, relaxed, party) plus a danceability classifier.
+Probabilities are stored as FANGE_*_SCORE tags; a derived
+FANGE_MOOD is written when the highest probability reaches
+--mood-min-prob. Existing tags are never overwritten unless
+--force is given, so corrections made in the dialog always win.
+
+Raw per-track features are cached in a CSV file (keyed by FANGE_ID
+when available, else by path+size+mtime), so changing thresholds
+or re-running the tag pass does not require re-decoding the
+library. The cache is updated even in dry-run mode; --refresh
+forces re-analysis.
+
+Requires: pip install essentia-tensorflow (energy-only with plain
+'essentia'), plus the model .pb files if mood analysis is enabled
+(see --models-dir). See docs/MANUAL.md.
+"""
+import argparse
+import csv
+import math
+import os
+import sys
+
+from collections import Counter
+from multiprocessing import Pool, get_context
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
+
+from fange_tagio import EXTENSIONS, Tags, update
+from fange_config import get_config
+
+
+# ------------------------------------------------------------
+# Models: (task, positive-class index in the 2-class output)
+# Verified against each model's metadata (.json) on
+# essentia.upf.edu: index 0/1 order differs per model!
+# ------------------------------------------------------------
+
+MODEL_VERSION = "musicnn-msd-1"
+
+MOOD_MODELS = [
+    ("HAPPY", "mood_happy", 0),
+    ("SAD", "mood_sad", 1),
+    ("AGGRESSIVE", "mood_aggressive", 0),
+    ("RELAXED", "mood_relaxed", 1),
+    ("PARTY", "mood_party", 1),
+]
+
+DANCEABILITY_MODEL = ("danceability", 0)
+
+ALL_MODELS = [(task, idx) for _suffix, task, idx in MOOD_MODELS]
+ALL_MODELS.append(DANCEABILITY_MODEL)
+
+MODEL_URL = "https://essentia.upf.edu/models/classifiers/{task}/{filename}"
+
+UNAVAILABLE = "-1"  # cache sentinel: computed, but not available
+
+
+def model_filename(task):
+    return f"{task}-{MODEL_VERSION}.pb"
+
+
+# ------------------------------------------------------------
+# Arguments
+# ------------------------------------------------------------
+
+parser = argparse.ArgumentParser(
+    prog="fange-essentia",
+    allow_abbrev=False,
+    description=(
+        "Classify tracks by energy (max short-term loudness) and "
+        "mood (MusiCNN classifiers) using Essentia."
+    ),
+    epilog=(
+        "Energy definition: FANGE_ENERGY is low/medium/high according "
+        "to the maximum 3-second EBUR128 loudness (LUFS) of the track. "
+        "The raw value is kept in FANGE_ENERGY_MAX_SCORE. "
+        "Mood probabilities are kept in FANGE_MOOD_<MOOD>_SCORE tags "
+        "and FANGE_DANCEABILITY_SCORE; FANGE_MOOD receives the most "
+        "probable mood when it reaches --mood-min-prob. "
+        "Existing tags are preserved unless --force is given. "
+        "Features are cached (default $FANGE_STATE_DIR/"
+        "essentia-features.csv) so threshold changes are cheap: "
+        "adjust --energy-low/--energy-high or the config values and "
+        "re-run with --force to re-derive FANGE_ENERGY."
+    ),
+)
+
+parser.add_argument("root", type=Path)
+
+parser.add_argument("--apply", action="store_true",
+                    help="write tags (default: dry run)")
+parser.add_argument("--force", action="store_true",
+                    help="overwrite existing FANGE_ENERGY / mood tags "
+                         "(also overwrites manual dialog values!)")
+parser.add_argument("--refresh", action="store_true",
+                    help="ignore the feature cache and re-analyze")
+parser.add_argument("--no-mood", action="store_true",
+                    help="energy only; do not run mood classifiers "
+                         "(works with plain 'essentia' pip package)")
+parser.add_argument("--jobs", type=int, default=None,
+                    help="parallel workers (default: CPU count)")
+parser.add_argument("--limit", type=int, default=None,
+                    help="analyze at most N not-yet-cached files "
+                         "(evenly spread over the library; useful "
+                         "to calibrate energy thresholds first)")
+parser.add_argument("--energy-low", type=float, default=None,
+                    metavar="LUFS",
+                    help="max short-term loudness at/below which "
+                         "energy is 'low' (config "
+                         "FANGE_ENERGY_LOW_LUFS, default -21)")
+parser.add_argument("--energy-high", type=float, default=None,
+                    metavar="LUFS",
+                    help="max short-term loudness at/above which "
+                         "energy is 'high' (config "
+                         "FANGE_ENERGY_HIGH_LUFS, default -12)")
+parser.add_argument("--mood-min-prob", type=float, default=None,
+                    help="minimum probability for derived FANGE_MOOD "
+                         "(config FANGE_MOOD_MIN_PROB, default 0.5)")
+parser.add_argument("--models-dir", default=None,
+                    help="directory with the model .pb files "
+                         "(config FANGE_ESSENTIA_MODELS_DIR, default "
+                         "~/.local/share/fange/essentia-models)")
+parser.add_argument("--cache", default=None,
+                    help="feature cache CSV (config "
+                         "FANGE_ESSENTIA_CACHE, default "
+                         "$FANGE_STATE_DIR/essentia-features.csv)")
+
+args = parser.parse_args()
+
+root = args.root.resolve()
+
+if not root.is_dir() or root == Path("/"):
+    parser.error("Invalid music directory")
+
+
+# ------------------------------------------------------------
+# Configuration resolution (CLI > config file > built-in)
+# ------------------------------------------------------------
+
+def config_number(cli_value, key, builtin):
+    raw = cli_value if cli_value is not None else get_config(key)
+    if raw is None or (isinstance(raw, str) and raw.strip() == ""):
+        return builtin
+    try:
+        return float(raw)
+    except (TypeError, ValueError):
+        parser.error(f"Invalid number for {key}: {raw!r}")
+
+
+low_cut = config_number(args.energy_low, "FANGE_ENERGY_LOW_LUFS", -21.0)
+high_cut = config_number(args.energy_high, "FANGE_ENERGY_HIGH_LUFS", -12.0)
+mood_min = config_number(args.mood_min_prob, "FANGE_MOOD_MIN_PROB", 0.5)
+
+if not low_cut < high_cut:
+    parser.error("Energy low threshold must be below the high threshold")
+if not 0.0 <= mood_min <= 1.0:
+    parser.error("--mood-min-prob must be between 0 and 1")
+
+jobs = args.jobs if args.jobs is not None else (os.cpu_count() or 1)
+if jobs < 1:
+    parser.error("--jobs must be at least 1")
+if args.limit is not None and args.limit < 1:
+    parser.error("--limit must be at least 1")
+
+use_mood = not args.no_mood
+
+models_dir = Path(
+    args.models_dir
+    or get_config("FANGE_ESSENTIA_MODELS_DIR")
+    or Path.home() / ".local" / "share" / "fange" / "essentia-models"
+).expanduser()
+
+state_dir = Path(
+    get_config("FANGE_STATE_DIR")
+    or Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local" / "state")) / "fange"
+).expanduser()
+
+cache_path = Path(
+    args.cache or get_config("FANGE_ESSENTIA_CACHE") or state_dir / "essentia-features.csv"
+).expanduser()
+
+
+# ------------------------------------------------------------
+# Essentia availability (checked fail-fast, before any work)
+# ------------------------------------------------------------
+
+os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "3")
+
+try:
+    import essentia.standard as _ess_check
+except ImportError:
+    parser.error(
+        "Essentia is not installed for this Python interpreter.\n"
+        "Install it with:\n"
+        "  pip install essentia-tensorflow\n"
+        "or, for energy-only analysis (--no-mood):\n"
+        "  pip install essentia\n"
+        "See docs/MANUAL.md."
+    )
+
+if use_mood:
+    if not hasattr(_ess_check, "TensorflowPredictMusiCNN"):
+        parser.error(
+            "This Essentia install has no TensorFlow support "
+            "(TensorflowPredictMusiCNN missing).\n"
+            "Install the TensorFlow build instead:\n"
+            "  pip install essentia-tensorflow\n"
+            "or run with --no-mood for energy-only analysis."
+        )
+
+    missing = [
+        model_filename(task)
+        for task, _idx in ALL_MODELS
+        if not (models_dir / model_filename(task)).is_file()
+    ]
+    if missing:
+        lines = [f"Missing Essentia models in {models_dir}:"]
+        lines += [f"  {name}" for name in missing]
+        lines.append("Download them with:")
+        for task, _idx in ALL_MODELS:
+            fname = model_filename(task)
+            if fname in missing:
+                lines.append(
+                    f"  wget -P {models_dir} "
+                    f"{MODEL_URL.format(task=task, filename=fname)}"
+                )
+        lines.append("(Or use --no-mood for energy-only analysis.)")
+        parser.error("\n".join(lines))
+
+
+# ------------------------------------------------------------
+# Reporting
+# ------------------------------------------------------------
+
+stats = Counter()
+fields = Counter()
+
+
+def problem(message):
+    stats["problems"] += 1
+    print(message, file=sys.stderr)
+
+
+# ------------------------------------------------------------
+# Feature cache
+# ------------------------------------------------------------
+
+CACHE_FIELDS = [
+    "key", "path", "size", "mtime_ns",
+    "max_st_lufs", "integrated_lufs", "loudness_range",
+    "mood_happy", "mood_sad", "mood_aggressive", "mood_relaxed",
+    "mood_party", "danceability", "model_sig",
+]
+
+MOOD_COLUMNS = [task for _suffix, task, _idx in MOOD_MODELS] + ["danceability"]
+
+
+def path_key(path):
+    return f"path:{path}"
+
+
+def id_key(identifier):
+    return f"id:{identifier}"
+
+
+def load_cache(path):
+    rows = {}
+    if not path.is_file():
+        return rows
+    try:
+        with open(path, encoding="utf-8", newline="") as stream:
+            for line, row in enumerate(csv.DictReader(stream), start=2):
+                try:
+                    key = row["key"]
+                    if not key:
+                        raise ValueError("row without key")
+                except (KeyError, TypeError, ValueError) as error:
+                    problem(f"CACHE ERROR | {path}:{line} | {error}")
+                    continue
+                rows[key] = row  # last row wins (append-only log)
+    except OSError as error:
+        problem(f"CACHE ERROR | {path} | {error}")
+    return rows
+
+
+def row_is_fresh(row, stat_result):
+    """Path-keyed rows must match current size/mtime; id-keyed
+    rows are valid by identity (the FANGE_ID names the recording,
+    tag edits do not change it)."""
+    if row["key"].startswith("id:"):
+        return True
+    try:
+        return (int(row["size"]) == stat_result.st_size
+                and int(row["mtime_ns"]) == stat_result.st_mtime_ns)
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
+def row_mood_complete(row):
+    if row.get("model_sig") != MODEL_VERSION:
+        return False
+    return all(row.get(column) not in (None, "") for column in MOOD_COLUMNS)
+
+
+def row_usable(row, stat_result):
+    if row is None or not row.get("max_st_lufs"):
+        return False
+    if not row_is_fresh(row, stat_result):
+        return False
+    if use_mood and not row_mood_complete(row):
+        return False
+    return True
+
+
+def parse_float(text):
+    try:
+        value = float(text)
+    except (TypeError, ValueError):
+        return None
+    return value if math.isfinite(value) else None
+
+
+def parse_probability(text):
+    if text in (None, "", UNAVAILABLE):
+        return None
+    value = parse_float(text)
+    if value is None or not 0.0 <= value <= 1.0:
+        return None
+    return value
+
+
+# ------------------------------------------------------------
+# Worker processes (Essentia analysis)
+# ------------------------------------------------------------
+
+_worker = {}
+
+
+def init_worker(models_directory, mood_enabled):
+    import essentia.standard as ess
+
+    _worker["ess"] = ess
+    _worker["predictors"] = {}
+    if mood_enabled:
+        for task, index in ALL_MODELS:
+            graph = models_directory / model_filename(task)
+            predictor = ess.TensorflowPredictMusiCNN(
+                graphFilename=str(graph)
+            )
+            _worker["predictors"][task] = (predictor, index)
+
+
+def mood_probability(predictions, index):
+    import numpy as np
+
+    values = np.asarray(predictions, dtype=float)
+    if values.size == 0:
+        return None
+    if values.ndim == 1:
+        values = values.reshape(1, -1)
+    if values.ndim != 2 or values.shape[1] <= index:
+        return None
+    patches = values[:, index]
+    patches = patches[np.isfinite(patches)]
+    if patches.size == 0:
+        return None
+    return min(1.0, max(0.0, float(patches.mean())))
+
+
+def analyze(job):
+    path_string = job[0]
+    ess = _worker["ess"]
+    try:
+        loaded = ess.AudioLoader(filename=path_string)()
+        if len(loaded) < 2:
+            return path_string, None, "unexpected AudioLoader output"
+        audio, rate = loaded[0], float(loaded[1])
+        if len(audio) == 0:
+            return path_string, None, "empty audio stream"
+        if getattr(audio, "ndim", 2) == 1:
+            audio = ess.StereoMuxer()(audio, audio)
+
+        # LoudnessEBUR128 standard output order (its C++ source):
+        # momentary, short-term, integrated, loudness range.
+        _momentary, short_term, integrated, loudness_range = (
+            ess.LoudnessEBUR128(sampleRate=rate)(audio)
+        )
+        short_values = [float(v) for v in short_term if math.isfinite(float(v))]
+        momentary_values = [float(v) for v in _momentary if math.isfinite(float(v))]
+        if short_values:
+            max_st = max(short_values)
+        elif momentary_values:
+            max_st = max(momentary_values)
+        else:
+            max_st = None
+
+        if max_st is None or max_st <= -70.0:
+            return path_string, None, "no measurable loudness (silence?)"
+
+        features = {
+            "max_st_lufs": f"{max_st:.3f}",
+            "integrated_lufs": f"{float(integrated):.3f}",
+            "loudness_range": f"{float(loudness_range):.3f}",
+        }
+
+        if _worker["predictors"]:
+            audio16 = ess.MonoLoader(
+                filename=path_string, sampleRate=16000, resampleQuality=4
+            )()
+            for task, (predictor, index) in _worker["predictors"].items():
+                probability = mood_probability(predictor(audio16), index)
+                features[task] = (
+                    UNAVAILABLE if probability is None else f"{probability:.4f}"
+                )
+
+        return path_string, features, None
+    except Exception as error:  # per-file isolation: report, continue
+        return path_string, None, f"{type(error).__name__}: {error}"
+
+
+# ------------------------------------------------------------
+# Desired tags for one file
+# ------------------------------------------------------------
+
+def desired_tags(get, row):
+    changes = {}
+
+    max_st = parse_float(row.get("max_st_lufs"))
+    if max_st is None:
+        return changes
+
+    if max_st <= low_cut:
+        energy = "low"
+    elif max_st >= high_cut:
+        energy = "high"
+    else:
+        energy = "medium"
+
+    if args.force or get("FANGE_ENERGY") is None:
+        changes["FANGE_ENERGY"] = energy
+    if args.force or get("FANGE_ENERGY_MAX_SCORE") is None:
+        changes["FANGE_ENERGY_MAX_SCORE"] = f"{max_st:.2f}"
+
+    probabilities = {}
+    for suffix, task, _index in MOOD_MODELS:
+        probability = parse_probability(row.get(task))
+        if probability is None:
+            continue
+        probabilities[suffix.lower()] = probability
+        key = f"FANGE_MOOD_{suffix}_SCORE"
+        if args.force or get(key) is None:
+            changes[key] = f"{probability:.3f}"
+
+    danceability = parse_probability(row.get("danceability"))
+    if danceability is not None:
+        if args.force or get("FANGE_DANCEABILITY_SCORE") is None:
+            changes["FANGE_DANCEABILITY_SCORE"] = f"{danceability:.3f}"
+
+    if probabilities:
+        best = max(probabilities, key=probabilities.get)
+        if probabilities[best] >= mood_min:
+            if args.force or get("FANGE_MOOD") is None:
+                changes["FANGE_MOOD"] = best
+
+    return changes
+
+
+# ------------------------------------------------------------
+# Discover files and match them against the cache
+# ------------------------------------------------------------
+
+print("Mode:", "APPLY" if args.apply else "DRY RUN",
+      "(feature cache is always updated)")
+
+if use_mood:
+    print(f"Mood models:       {models_dir} ({MODEL_VERSION})")
+else:
+    print("Mood models:       disabled (--no-mood)")
+print(f"Feature cache:     {cache_path}")
+print(f"Energy thresholds: low <= {low_cut:.1f} LUFS, "
+      f"high >= {high_cut:.1f} LUFS (max short-term loudness)")
+if use_mood:
+    print(f"Mood threshold:    derived FANGE_MOOD needs >= {mood_min:.2f}")
+print()
+print("Scanning collection...", flush=True)
+
+cache = load_cache(cache_path)
+
+discovered = []   # (path, stat_result)
+for directory, _, filenames in os.walk(root, onerror=problem):
+    for filename in filenames:
+        if filename.startswith(".fange-tag."):
+            continue
+        path = Path(directory) / filename
+        if path.suffix.lower() in EXTENSIONS:
+            discovered.append(path)
+
+discovered.sort(key=lambda p: str(p))
+stats["discovered"] = len(discovered)
+
+
+def file_identifier(path):
+    try:
+        return Tags(path).get("FANGE_ID")
+    except Exception:
+        return None
+
+
+usable = {}       # Path -> cache row
+pending = []      # (path, key, stat_result)
+
+for path in discovered:
+    try:
+        stat_result = path.stat()
+    except OSError as error:
+        problem(f"STAT ERROR | {path} | {error}")
+        continue
+
+    row = None if args.refresh else cache.get(path_key(path))
+    if row_usable(row, stat_result):
+        usable[path] = row
+        stats["from_cache"] += 1
+        continue
+
+    # Only now (cache miss by path) pay for reading FANGE_ID:
+    # library files that moved keep valid features under their ID.
+    identifier = None if args.refresh else file_identifier(path)
+    key = id_key(identifier) if identifier else path_key(path)
+    row = cache.get(key) if not args.refresh else None
+    if row_usable(row, stat_result):
+        usable[path] = row
+        stats["from_cache"] += 1
+        continue
+
+    pending.append((path, key, stat_result))
+
+if args.limit is not None and len(pending) > args.limit:
+    step = len(pending) / args.limit
+    picked = {int(i * step) for i in range(args.limit)}
+    pending = [job for i, job in enumerate(pending) if i in picked]
+
+print(f"Discovered: {stats['discovered']:,} files | "
+      f"cached: {stats['from_cache']:,} | "
+      f"to analyze: {len(pending):,}", flush=True)
+
+
+# ------------------------------------------------------------
+# Analysis pass (resumable: rows appended as workers finish)
+# ------------------------------------------------------------
+
+if pending:
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    write_header = not cache_path.is_file() or cache_path.stat().st_size == 0
+
+    work_items = [
+        (str(path), key, stat_result.st_size, stat_result.st_mtime_ns)
+        for path, key, stat_result in pending
+    ]
+    job_by_path = {str(path): (path, key, stat_result)
+                   for path, key, stat_result in pending}
+
+    context = get_context("fork")
+    with open(cache_path, "a", encoding="utf-8", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=CACHE_FIELDS)
+        if write_header:
+            writer.writeheader()
+            stream.flush()
+
+        with context.Pool(
+            jobs,
+            initializer=init_worker,
+            initargs=(models_dir, use_mood),
+        ) as pool:
+            for path_string, features, error in pool.imap_unordered(
+                analyze, work_items, chunksize=10
+            ):
+                path, key, stat_result = job_by_path[path_string]
+                stats["analyzed"] += 1
+
+                if stats["analyzed"] % 500 == 0:
+                    print(f"  Analyzed {stats['analyzed']:,}", flush=True)
+
+                if error is not None or features is None:
+                    stats["analysis_failed"] += 1
+                    problem(f"ANALYSIS ERROR | {path} | {error}")
+                    continue
+
+                row = {column: "" for column in CACHE_FIELDS}
+                row.update(features)
+                row.update({
+                    "key": key,
+                    "path": str(path),
+                    "size": stat_result.st_size,
+                    "mtime_ns": stat_result.st_mtime_ns,
+                    "model_sig": MODEL_VERSION if use_mood else "",
+                })
+                writer.writerow(row)
+                stream.flush()
+                cache[key] = row
+                usable[path] = row
+
+
+# ------------------------------------------------------------
+# Loudness distribution (threshold calibration feedback)
+# ------------------------------------------------------------
+
+loudness_values = []
+for row in usable.values():
+    value = parse_float(row.get("max_st_lufs"))
+    if value is not None:
+        loudness_values.append(value)
+
+if loudness_values:
+    loudness_values.sort()
+    print()
+    print("Maximum short-term loudness (LUFS) over "
+          f"{len(loudness_values):,} analyzed tracks:")
+    for label, fraction in (("5%", 0.05), ("10%", 0.10), ("25%", 0.25),
+                            ("50%", 0.50), ("75%", 0.75), ("90%", 0.90),
+                            ("95%", 0.95)):
+        position = fraction * (len(loudness_values) - 1)
+        lower = int(position)
+        upper = min(lower + 1, len(loudness_values) - 1)
+        value = (loudness_values[lower] * (1 - (position - lower))
+                 + loudness_values[upper] * (position - lower))
+        print(f"  p{label:<4s} {value:8.2f}")
+    band_counts = Counter(
+        "low" if v <= low_cut else "high" if v >= high_cut else "medium"
+        for v in loudness_values
+    )
+    total = len(loudness_values)
+    print(f"  At current thresholds: "
+          f"low {band_counts['low']:,} ({band_counts['low'] / total:.0%}), "
+          f"medium {band_counts['medium']:,} ({band_counts['medium'] / total:.0%}), "
+          f"high {band_counts['high']:,} ({band_counts['high'] / total:.0%})")
+
+
+# ------------------------------------------------------------
+# Tag pass
+# ------------------------------------------------------------
+
+print()
+print("Processing collection...", flush=True)
+
+for directory, _subdirs, filenames in os.walk(root, onerror=problem):
+    for filename in filenames:
+        if filename.startswith(".fange-tag."):
+            continue
+
+        path = Path(directory) / filename
+        if path.suffix.lower() not in EXTENSIONS:
+            continue
+
+        row = usable.get(path)
+        if row is None:
+            continue
+
+        stats["processed"] += 1
+
+        if stats["processed"] % 1000 == 0:
+            print(
+                f"  Processed {stats['processed']:,}"
+                f" | Changes {stats['changed']:,}",
+                flush=True,
+            )
+
+        try:
+            changed = update(
+                path,
+                lambda get: desired_tags(get, row),
+                dry_run=not args.apply,
+            )
+            if changed:
+                stats["changed"] += 1
+                fields.update(changed)
+            else:
+                stats["unchanged"] += 1
+        except Exception as error:
+            stats["failed"] += 1
+            problem(f"METADATA ERROR | {path} | {error}")
+
+
+# ------------------------------------------------------------
+# Final report
+# ------------------------------------------------------------
+
+print()
+print("=============== ESSENTIA REPORT ===============")
+print()
+
+print(f"Files discovered:         {stats['discovered']:9,d}")
+print(f"Analyzed this run:        {stats['analyzed']:9,d}")
+print(f"Loaded from cache:        {stats['from_cache']:9,d}")
+print(f"Files requiring changes:  {stats['changed']:9,d}")
+print(f"Files already correct:    {stats['unchanged']:9,d}")
+print(f"Analysis failures:        {stats['analysis_failed']:9,d}")
+print(f"Metadata failures:        {stats['failed']:9,d}")
+print(f"Total problems:           {stats['problems']:9,d}")
+
+print()
+print("Individual metadata changes:")
+print()
+
+for key, count in sorted(fields.items()):
+    print(f"  {key:32s} {count:9,d}")
+
+print()
+
+if args.apply:
+    print("Classification complete.")
+else:
+    print("Dry run complete. No music files were modified.")
+
+sys.exit(1 if stats["problems"] else 0)

@@ -18,14 +18,30 @@ or re-running the tag pass does not require re-decoding the
 library. The cache is updated even in dry-run mode; --refresh
 forces re-analysis.
 
-Requires: pip install essentia-tensorflow (energy-only with plain
-'essentia'), plus the model .pb files if mood analysis is enabled
-(see --models-dir). See docs/MANUAL.md.
+Voice presence comes from Essentia's voice_instrumental
+classifier, written into the same FANGE_VOCAL_* fields that
+fange-enrich uses (source "essentia"), so existing voice
+playlists work off either producer.
+
+Requires: pip install essentia-tensorflow (energy-only with
+plain 'essentia'), plus the model .pb files if mood/voice
+analysis is enabled (see --models-dir). If Essentia is missing,
+the script can set up a managed venv at
+~/.local/share/fange/venv (--setup, or an interactive prompt);
+see docs/MANUAL.md. Runs on CPU (no GPU needed).
+
+Safe to stop and resume: every analyzed track is checkpointed
+to the cache immediately, interruptions exit cleanly, and
+re-running continues where the previous run stopped.
 """
 import argparse
 import csv
+import fcntl
 import math
 import os
+import shutil
+import signal
+import subprocess
 import sys
 
 from collections import Counter
@@ -34,8 +50,12 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
 
-from fange_tagio import EXTENSIONS, Tags, update
 from fange_config import get_config
+
+# fange_tagio (and thus Mutagen) is imported further down, AFTER
+# the Essentia bootstrap: on a machine where Essentia lives in a
+# venv but Mutagen does not, this script must still be able to
+# parse arguments, print --help, and re-exec into the venv.
 
 
 # ------------------------------------------------------------
@@ -55,6 +75,11 @@ MOOD_MODELS = [
 ]
 
 DANCEABILITY_MODEL = ("danceability", 0)
+
+# voice_instrumental classes are ["instrumental", "voice"]:
+# the voice probability is output index 1. (Verified against the
+# model metadata; index order differs per model!)
+VOICE_MODEL = ("voice_instrumental", 1)
 
 ALL_MODELS = [(task, idx) for _suffix, task, idx in MOOD_MODELS]
 ALL_MODELS.append(DANCEABILITY_MODEL)
@@ -86,7 +111,14 @@ parser = argparse.ArgumentParser(
         "Mood probabilities are kept in FANGE_MOOD_<MOOD>_SCORE tags "
         "and FANGE_DANCEABILITY_SCORE; FANGE_MOOD receives the most "
         "probable mood when it reaches --mood-min-prob. "
+        "Voice presence (voice_instrumental classifier) is kept in "
+        "FANGE_VOCAL_SCORE / FANGE_VOCAL_P90_SCORE with source "
+        "'essentia'; FANGE_VOCAL_BOOL is initialized (never "
+        "overwritten) outside the 0.4-0.6 uncertainty band. "
         "Existing tags are preserved unless --force is given. "
+        "If Essentia is not installed for this interpreter, the "
+        "script re-execs into ~/.local/share/fange/venv when it "
+        "exists, or creates it with --setup. "
         "Features are cached (default $FANGE_STATE_DIR/"
         "essentia-features.csv) so threshold changes are cheap: "
         "adjust --energy-low/--energy-high or the config values and "
@@ -104,8 +136,23 @@ parser.add_argument("--force", action="store_true",
 parser.add_argument("--refresh", action="store_true",
                     help="ignore the feature cache and re-analyze")
 parser.add_argument("--no-mood", action="store_true",
-                    help="energy only; do not run mood classifiers "
-                         "(works with plain 'essentia' pip package)")
+                    help="energy only; do not run mood/voice "
+                         "classifiers (works with plain 'essentia' "
+                         "pip package)")
+parser.add_argument("--no-voice", action="store_true",
+                    help="skip the voice_instrumental classifier "
+                         "(mood and energy still run)")
+parser.add_argument("--setup", action="store_true",
+                    help="create/repair the managed Essentia venv "
+                         "(~/.local/share/fange/venv), install "
+                         "essentia-tensorflow + mutagen, download "
+                         "missing models, then continue")
+parser.add_argument("--no-setup", action="store_true",
+                    help="never prompt or auto-create the venv")
+parser.add_argument("--venv", default=None,
+                    help="managed venv directory (config "
+                         "FANGE_ESSENTIA_VENV, default "
+                         "~/.local/share/fange/venv)")
 parser.add_argument("--jobs", type=int, default=None,
                     help="parallel workers (default: CPU count)")
 parser.add_argument("--limit", type=int, default=None,
@@ -172,6 +219,23 @@ if args.limit is not None and args.limit < 1:
     parser.error("--limit must be at least 1")
 
 use_mood = not args.no_mood
+use_voice = use_mood and not args.no_voice
+
+
+def required_tasks():
+    tasks = []
+    if use_mood:
+        tasks += [task for task, _index in ALL_MODELS]
+    if use_voice:
+        tasks.append(VOICE_MODEL[0])
+    return tasks
+
+
+venv_dir = Path(
+    args.venv
+    or get_config("FANGE_ESSENTIA_VENV")
+    or Path.home() / ".local" / "share" / "fange" / "venv"
+).expanduser()
 
 models_dir = Path(
     args.models_dir
@@ -190,51 +254,259 @@ cache_path = Path(
 
 
 # ------------------------------------------------------------
-# Essentia availability (checked fail-fast, before any work)
+# Essentia availability: import it, or bootstrap a managed venv
 # ------------------------------------------------------------
 
 os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "3")
 
-try:
-    import essentia.standard as _ess_check
-except ImportError:
+REEXEC_GUARD = "FANGE_ESSENTIA_REEXECED"
+
+
+def venv_python(directory):
+    return directory / "bin" / "python"
+
+
+def reexec_with(python_exe):
+    os.environ[REEXEC_GUARD] = "1"
+    script = str(Path(__file__).resolve())
+    os.execv(str(python_exe), [str(python_exe), script, *sys.argv[1:]])
+
+
+def pip_install(python_exe):
+    print(f"Installing essentia-tensorflow + mutagen with {python_exe} ...",
+          flush=True)
+    subprocess.run(
+        [str(python_exe), "-m", "pip", "install",
+         "essentia-tensorflow", "mutagen"],
+        check=True,
+    )
+
+
+def download_models(tasks):
+    import urllib.request
+
+    if not tasks:
+        return
+    models_dir.mkdir(parents=True, exist_ok=True)
+    for task in tasks:
+        filename = model_filename(task)
+        target = models_dir / filename
+        if target.is_file():
+            continue
+        url = MODEL_URL.format(task=task, filename=filename)
+        print(f"Downloading {filename} ...", flush=True)
+        temporary = target.with_suffix(".part")
+        try:
+            with urllib.request.urlopen(url, timeout=300) as response, \
+                    open(temporary, "wb") as stream:
+                shutil.copyfileobj(response, stream)
+            temporary.rename(target)
+        except Exception as error:
+            print(f"WARNING: could not download {filename}: {error}",
+                  file=sys.stderr)
+            temporary.unlink(missing_ok=True)
+
+
+def create_venv(directory):
+    candidates = []
+    for candidate in (
+        os.environ.get("FANGE_ESSENTIA_PYTHON"),
+        shutil.which("python3.12"),
+        shutil.which("python3.11"),
+        shutil.which("python3.10"),
+        shutil.which("python3.13"),
+        sys.executable,
+    ):
+        if candidate and candidate not in candidates:
+            candidates.append(candidate)
+
+    last_error = None
+    for candidate in candidates:
+        created_here = False
+        try:
+            print(f"Creating virtualenv at {directory} with {candidate} ...",
+                  flush=True)
+            subprocess.run([candidate, "-m", "venv", str(directory)],
+                           check=True)
+            created_here = True
+            pip_install(venv_python(directory))
+            return venv_python(directory)
+        except Exception as error:
+            last_error = error
+            print(f"Setup attempt with {candidate} failed: {error}",
+                  file=sys.stderr)
+            if created_here:
+                shutil.rmtree(directory, ignore_errors=True)
+    parser.error(
+        f"Automatic Essentia setup failed ({last_error}).\n"
+        "Manual setup:\n"
+        "  python3 -m venv ~/.local/share/fange/venv\n"
+        "  ~/.local/share/fange/venv/bin/pip install "
+        "essentia-tensorflow mutagen\n"
+        "See docs/MANUAL.md."
+    )
+
+
+def setup_allowed(prompt):
+    if args.no_setup:
+        return False
+    if args.setup:
+        return True
+    if not sys.stdin.isatty():
+        return False
+    try:
+        answer = input(prompt + " [y/N] ")
+    except EOFError:
+        return False
+    return answer.strip().lower() in ("y", "yes")
+
+
+def probe_essentia():
+    """(installed, has_tensorflow) via a throwaway subprocess.
+
+    The parent process must NEVER import essentia/TensorFlow
+    itself: forking afterwards deadlocks the workers' TensorFlow
+    sessions. Availability is therefore probed in a child process
+    that exits right away.
+    """
+    code = (
+        "import essentia.standard as m;"
+        "print('TFPROBE:' + str(hasattr(m, 'TensorflowPredictMusiCNN')))"
+    )
+    try:
+        result = subprocess.run(
+            [sys.executable, "-c", code],
+            check=True, capture_output=True, text=True, timeout=180,
+        )
+    except Exception:
+        return False, False
+    return True, "TFPROBE:True" in result.stdout
+
+
+def ensure_essentia():
+    installed, has_tensorflow = probe_essentia()
+    if installed and (not required_tasks() or has_tensorflow):
+        if args.setup:
+            download_models(required_tasks())
+        return
+
+    if os.environ.get(REEXEC_GUARD):
+        parser.error(
+            "Essentia is still unavailable after switching "
+            "interpreters (see above).\n"
+            "Fix manually:\n"
+            "  pip install essentia-tensorflow mutagen\n"
+            "in the interpreter/venv you want to use, or run "
+            "with --setup to rebuild the managed venv."
+        )
+
+    if sys.prefix != sys.base_prefix:
+        # Already inside a venv: set this one up, don't hijack it.
+        if setup_allowed(
+            "Install essentia-tensorflow + mutagen into this venv?"
+        ):
+            pip_install(Path(sys.executable))
+            download_models(required_tasks())
+            reexec_with(Path(sys.executable))
+        parser.error(
+            "Essentia is not installed in this venv.\n"
+            "Install it with:\n"
+            "  pip install essentia-tensorflow mutagen\n"
+            "or re-run with --setup. (Energy-only: pip install "
+            "essentia.) See docs/MANUAL.md."
+        )
+
+    managed = venv_python(venv_dir)
+    if managed.is_file() and not args.setup:
+        reexec_with(managed)
+
+    if setup_allowed(
+        f"Essentia is not available here. Set up the managed "
+        f"venv at {venv_dir} (downloads essentia-tensorflow)?"
+    ):
+        if managed.is_file():
+            pip_install(managed)
+        else:
+            create_venv(venv_dir)
+        download_models(required_tasks())
+        reexec_with(venv_python(venv_dir))
+
     parser.error(
         "Essentia is not installed for this Python interpreter.\n"
-        "Install it with:\n"
+        "Options:\n"
+        "  fange-essentia --setup        (create the managed venv "
+        "at ~/.local/share/fange/venv)\n"
         "  pip install essentia-tensorflow\n"
         "or, for energy-only analysis (--no-mood):\n"
         "  pip install essentia\n"
         "See docs/MANUAL.md."
     )
 
-if use_mood:
-    if not hasattr(_ess_check, "TensorflowPredictMusiCNN"):
-        parser.error(
-            "This Essentia install has no TensorFlow support "
-            "(TensorflowPredictMusiCNN missing).\n"
-            "Install the TensorFlow build instead:\n"
-            "  pip install essentia-tensorflow\n"
-            "or run with --no-mood for energy-only analysis."
-        )
 
-    missing = [
-        model_filename(task)
-        for task, _idx in ALL_MODELS
+ensure_essentia()
+
+# Deferred import: only now is Mutagen guaranteed available
+# (either it was all along, or we re-execed into the managed venv).
+from fange_tagio import EXTENSIONS, Tags, update
+
+if required_tasks():
+
+    missing_tasks = [
+        task for task in required_tasks()
         if not (models_dir / model_filename(task)).is_file()
     ]
-    if missing:
+    if missing_tasks:
+        # First-run convenience: fetch missing models automatically.
+        # (--setup does the same before re-exec; on later runs this
+        # list is empty. Falls through to instructions on failure.)
+        download_models(missing_tasks)
+        missing_tasks = [
+            task for task in missing_tasks
+            if not (models_dir / model_filename(task)).is_file()
+        ]
+    if missing_tasks:
+        missing = [model_filename(task) for task in missing_tasks]
         lines = [f"Missing Essentia models in {models_dir}:"]
         lines += [f"  {name}" for name in missing]
         lines.append("Download them with:")
-        for task, _idx in ALL_MODELS:
+        for task in missing_tasks:
             fname = model_filename(task)
-            if fname in missing:
-                lines.append(
-                    f"  wget -P {models_dir} "
-                    f"{MODEL_URL.format(task=task, filename=fname)}"
-                )
-        lines.append("(Or use --no-mood for energy-only analysis.)")
+            lines.append(
+                f"  wget -P {models_dir} "
+                f"{MODEL_URL.format(task=task, filename=fname)}"
+            )
+        lines.append("Check your network connection and re-run, "
+                     "or use --no-mood for energy-only analysis.")
         parser.error("\n".join(lines))
+
+
+# ------------------------------------------------------------
+# Single-instance lock on the feature cache
+# (a stopped run releases it via process exit; a concurrent
+# run fails fast instead of interleaving cache appends)
+# ------------------------------------------------------------
+
+cache_path.parent.mkdir(parents=True, exist_ok=True)
+lock_fd = os.open(str(cache_path) + ".lock", os.O_CREAT | os.O_RDWR, 0o644)
+try:
+    fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except OSError:
+    parser.error(
+        f"Another fange-essentia instance is already using "
+        f"{cache_path}.\nStop it first (or let it finish), then "
+        f"re-run: cached progress is kept and the run resumes."
+    )
+
+
+class Interrupted(Exception):
+    """Raised by the SIGTERM handler for a clean shutdown."""
+
+
+def _handle_sigterm(signum, frame):
+    raise Interrupted(signum)
+
+
+signal.signal(signal.SIGTERM, _handle_sigterm)
 
 
 # ------------------------------------------------------------
@@ -258,10 +530,21 @@ CACHE_FIELDS = [
     "key", "path", "size", "mtime_ns",
     "max_st_lufs", "integrated_lufs", "loudness_range",
     "mood_happy", "mood_sad", "mood_aggressive", "mood_relaxed",
-    "mood_party", "danceability", "model_sig",
+    "mood_party", "danceability", "voice_mean", "voice_p90",
+    "model_sig",
 ]
 
 MOOD_COLUMNS = [task for _suffix, task, _idx in MOOD_MODELS] + ["danceability"]
+VOICE_COLUMNS = ["voice_mean", "voice_p90"]
+
+
+def classifier_columns():
+    columns = []
+    if use_mood:
+        columns += MOOD_COLUMNS
+    if use_voice:
+        columns += VOICE_COLUMNS
+    return columns
 
 
 def path_key(path):
@@ -276,9 +559,14 @@ def load_cache(path):
     rows = {}
     if not path.is_file():
         return rows
+
+    loaded = []
+    header = None
     try:
         with open(path, encoding="utf-8", newline="") as stream:
-            for line, row in enumerate(csv.DictReader(stream), start=2):
+            reader = csv.DictReader(stream)
+            header = reader.fieldnames
+            for line, row in enumerate(reader, start=2):
                 try:
                     key = row["key"]
                     if not key:
@@ -286,9 +574,29 @@ def load_cache(path):
                 except (KeyError, TypeError, ValueError) as error:
                     problem(f"CACHE ERROR | {path}:{line} | {error}")
                     continue
-                rows[key] = row  # last row wins (append-only log)
+                loaded.append(row)  # append-only log; last row wins
     except OSError as error:
         problem(f"CACHE ERROR | {path} | {error}")
+        return rows
+
+    # Normalize to the current columns (older caches lack newer
+    # feature columns); rewrite once so appends stay well-formed.
+    normalized = [
+        {column: (row.get(column) or "") for column in CACHE_FIELDS}
+        for row in loaded
+    ]
+    if header != CACHE_FIELDS:
+        try:
+            with open(path, "w", encoding="utf-8", newline="") as stream:
+                writer = csv.DictWriter(stream, fieldnames=CACHE_FIELDS)
+                writer.writeheader()
+                writer.writerows(normalized)
+            print(f"Migrated feature cache to current format: {path}")
+        except OSError as error:
+            problem(f"CACHE ERROR | {path} | {error}")
+
+    for row in normalized:
+        rows[row["key"]] = row
     return rows
 
 
@@ -305,10 +613,11 @@ def row_is_fresh(row, stat_result):
         return False
 
 
-def row_mood_complete(row):
+def row_classifiers_complete(row):
     if row.get("model_sig") != MODEL_VERSION:
         return False
-    return all(row.get(column) not in (None, "") for column in MOOD_COLUMNS)
+    return all(row.get(column) not in (None, "")
+               for column in classifier_columns())
 
 
 def row_usable(row, stat_result):
@@ -316,7 +625,7 @@ def row_usable(row, stat_result):
         return False
     if not row_is_fresh(row, stat_result):
         return False
-    if use_mood and not row_mood_complete(row):
+    if classifier_columns() and not row_classifiers_complete(row):
         return False
     return True
 
@@ -345,21 +654,38 @@ def parse_probability(text):
 _worker = {}
 
 
-def init_worker(models_directory, mood_enabled):
+def init_worker(models_directory, mood_enabled, voice_enabled):
+    # Essentia/TensorFlow C++ log chatter from workers (thousands
+    # of lines per run) goes to /dev/null; Python-level failures
+    # are reported through analyze() return values instead.
+    devnull_fd = os.open(os.devnull, os.O_WRONLY)
+    os.dup2(devnull_fd, 2)
+    if devnull_fd > 2:
+        os.close(devnull_fd)
+
+    # One worker process per core: keep each worker's TensorFlow
+    # helper threads at 1 so N workers don't oversubscribe the CPU.
+    os.environ.setdefault("TF_NUM_INTEROP_THREADS", "1")
+    os.environ.setdefault("OMP_NUM_THREADS", "1")
+
     import essentia.standard as ess
 
     _worker["ess"] = ess
     _worker["predictors"] = {}
+    tasks = []
     if mood_enabled:
-        for task, index in ALL_MODELS:
-            graph = models_directory / model_filename(task)
-            predictor = ess.TensorflowPredictMusiCNN(
-                graphFilename=str(graph)
-            )
-            _worker["predictors"][task] = (predictor, index)
+        tasks += ALL_MODELS
+    if voice_enabled:
+        tasks.append(VOICE_MODEL)
+    for task, index in tasks:
+        graph = models_directory / model_filename(task)
+        predictor = ess.TensorflowPredictMusiCNN(
+            graphFilename=str(graph)
+        )
+        _worker["predictors"][task] = (predictor, index)
 
 
-def mood_probability(predictions, index):
+def positive_values(predictions, index):
     import numpy as np
 
     values = np.asarray(predictions, dtype=float)
@@ -372,6 +698,13 @@ def mood_probability(predictions, index):
     patches = values[:, index]
     patches = patches[np.isfinite(patches)]
     if patches.size == 0:
+        return None
+    return patches
+
+
+def mood_probability(predictions, index):
+    patches = positive_values(predictions, index)
+    if patches is None:
         return None
     return min(1.0, max(0.0, float(patches.mean())))
 
@@ -417,12 +750,28 @@ def analyze(job):
                 filename=path_string, sampleRate=16000, resampleQuality=4
             )()
             for task, (predictor, index) in _worker["predictors"].items():
-                probability = mood_probability(predictor(audio16), index)
+                predictions = predictor(audio16)
+                if task == VOICE_MODEL[0]:
+                    patches = positive_values(predictions, index)
+                    if patches is None:
+                        features["voice_mean"] = UNAVAILABLE
+                        features["voice_p90"] = UNAVAILABLE
+                    else:
+                        import numpy as np
+
+                        features["voice_mean"] = f"{float(patches.mean()):.4f}"
+                        features["voice_p90"] = (
+                            f"{float(np.percentile(patches, 90)):.4f}"
+                        )
+                    continue
+                probability = mood_probability(predictions, index)
                 features[task] = (
                     UNAVAILABLE if probability is None else f"{probability:.4f}"
                 )
 
         return path_string, features, None
+    except Interrupted:
+        raise
     except Exception as error:  # per-file isolation: report, continue
         return path_string, None, f"{type(error).__name__}: {error}"
 
@@ -471,6 +820,32 @@ def desired_tags(get, row):
             if args.force or get("FANGE_MOOD") is None:
                 changes["FANGE_MOOD"] = best
 
+    # Voice presence, in the same fields fange-enrich uses.
+    # Written as one set (score + source + class), gated on the
+    # score being absent, so a VGGish-derived score is never
+    # mixed with an Essentia source label.
+    if use_voice:
+        voice_mean = parse_probability(row.get("voice_mean"))
+        voice_p90 = parse_probability(row.get("voice_p90"))
+        if voice_mean is not None and (
+            args.force or get("FANGE_VOCAL_SCORE") is None
+        ):
+            changes["FANGE_VOCAL_SCORE"] = f"{voice_mean:.3f}"
+            if voice_p90 is not None:
+                changes["FANGE_VOCAL_P90_SCORE"] = f"{voice_p90:.3f}"
+            changes["FANGE_VOCAL_SOURCE"] = "essentia"
+            if voice_mean >= 0.6:
+                auto_class, bool_value = "vocal", "true"
+            elif voice_mean <= 0.4:
+                auto_class, bool_value = "instrumental", "false"
+            else:
+                auto_class, bool_value = "review", None
+            changes["FANGE_VOCAL_AUTO_CLASS"] = auto_class
+            # Initialize the definitive field only; never
+            # overwrite an existing personal decision.
+            if bool_value is not None and get("FANGE_VOCAL_BOOL") is None:
+                changes["FANGE_VOCAL_BOOL"] = bool_value
+
     return changes
 
 
@@ -481,10 +856,13 @@ def desired_tags(get, row):
 print("Mode:", "APPLY" if args.apply else "DRY RUN",
       "(feature cache is always updated)")
 
-if use_mood:
-    print(f"Mood models:       {models_dir} ({MODEL_VERSION})")
+if required_tasks():
+    print(f"Classifiers:       mood+voice+danceability from {models_dir}")
+    print(f"                   ({MODEL_VERSION} models)")
+    if not use_voice:
+        print("Voice classifier:  disabled (--no-voice)")
 else:
-    print("Mood models:       disabled (--no-mood)")
+    print("Classifiers:       disabled (--no-mood, energy only)")
 print(f"Feature cache:     {cache_path}")
 print(f"Energy thresholds: low <= {low_cut:.1f} LUFS, "
       f"high >= {high_cut:.1f} LUFS (max short-term loudness)")
@@ -575,19 +953,22 @@ if pending:
             writer.writeheader()
             stream.flush()
 
-        with context.Pool(
+        pool = context.Pool(
             jobs,
             initializer=init_worker,
-            initargs=(models_dir, use_mood),
-        ) as pool:
+            initargs=(models_dir, use_mood, use_voice),
+        )
+        try:
             for path_string, features, error in pool.imap_unordered(
-                analyze, work_items, chunksize=10
+                analyze, work_items, chunksize=2
             ):
                 path, key, stat_result = job_by_path[path_string]
                 stats["analyzed"] += 1
 
                 if stats["analyzed"] % 500 == 0:
                     print(f"  Analyzed {stats['analyzed']:,}", flush=True)
+                    stream.flush()
+                    os.fsync(stream.fileno())
 
                 if error is not None or features is None:
                     stats["analysis_failed"] += 1
@@ -607,6 +988,34 @@ if pending:
                 stream.flush()
                 cache[key] = row
                 usable[path] = row
+        except (KeyboardInterrupt, Interrupted):
+            print(
+                f"\nInterrupted after {stats['analyzed']:,} analyzed "
+                f"tracks this run. Progress is saved in the cache; "
+                f"re-run the same command to resume.",
+                file=sys.stderr,
+                flush=True,
+            )
+            # Best-effort SIGKILL of the workers (pool internals
+            # differ across Python versions; never let this stall
+            # the shutdown). pool.terminate() can itself stall
+            # when a worker is stuck in a long C++ inference call.
+            # Completed rows are already flushed to the cache.
+            try:
+                for worker in getattr(pool, "_pool", []) or []:
+                    if worker.is_alive():
+                        worker.kill()
+            except Exception:
+                pass
+            # os._exit (not sys.exit): interpreter shutdown would
+            # wait on the pool's handler threads, which can stall
+            # when workers were killed mid-task. Everything
+            # durable (cache rows) is already flushed, and process
+            # exit releases the cache lock.
+            os._exit(130)
+        else:
+            pool.close()
+            pool.join()
 
 
 # ------------------------------------------------------------

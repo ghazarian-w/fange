@@ -59,3 +59,7 @@ FANGE_SORTED_CREDIT_SECONDS="30"
 # FANGE_ESSENTIA_MODELS_DIR="$HOME/.local/share/fange/essentia-models"
 # Feature cache CSV (default: $FANGE_STATE_DIR/essentia-features.csv).
 # FANGE_ESSENTIA_CACHE="$HOME/.local/state/fange/essentia-features.csv"
+# Managed virtualenv for `fange-essentia --setup` (created on
+# demand; default shown). FANGE_ESSENTIA_PYTHON overrides the
+# interpreter used to create it.
+# FANGE_ESSENTIA_VENV="$HOME/.local/share/fange/venv"

@@ -130,7 +130,7 @@ nonempty, single-line strings. User-defined fields are allowed.
 | `FANGE_EVALUATED_DATE` | `YYYY-MM-DD` of the last evaluation |
 | `FANGE_VOCAL_BOOL` | Definitive understandable-voice decision (`true`/`false`) |
 | `FANGE_VOCAL_SCORE`, `FANGE_VOCAL_P90_SCORE` | Automatic voice scores |
-| `FANGE_VOCAL_SOURCE` | `original` or `vggish` |
+| `FANGE_VOCAL_SOURCE` | `original`, `vggish`, or `essentia` (automatic) |
 | `FANGE_VOCAL_AUTO_CLASS` | `vocal`, `instrumental`, or `review` |
 | `FANGE_MOOD` | Mood label: `happy` / `sad` / `aggressive` / `relaxed` / `party` (personal, or derived by `fange-essentia`) |
 | `FANGE_CONTEXT` | Free-text personal listening-context label |
@@ -335,31 +335,30 @@ absent — your corrections are never overwritten. `--stamp-rated`
 ***replaces*** existing dates (Level 0 included, unrated
 excluded): use it once to set a baseline, not in routine imports.
 
-## 5.8b. `fange-essentia` — automatic energy/mood classification
+## 5.8b. `fange-essentia` — automatic energy/mood/voice classification
 
-Optional; needs Essentia (not in the dependency list above):
+Optional; needs Essentia (not in the dependency list above).
+Everything runs on the CPU — no GPU is assumed or required.
+First run: let the script set itself up. `--setup` creates a
+managed virtualenv at `~/.local/share/fange/venv` (override
+with `FANGE_ESSENTIA_VENV` or `--venv`), installs
+`essentia-tensorflow` + `mutagen` into it, downloads any
+missing classifier models, and re-runs itself from there.
+Missing models are also auto-downloaded on ordinary runs.
 
-```bash
-pip install essentia-tensorflow   # energy + mood
-pip install essentia              # energy only (--no-mood)
-
-# Mood models, once, into the default models directory:
-mkdir -p ~/.local/share/fange/essentia-models
-cd ~/.local/share/fange/essentia-models
-for task in mood_happy mood_sad mood_aggressive mood_relaxed mood_party danceability; do
-    wget https://essentia.upf.edu/models/classifiers/$task/$task-musicnn-msd-1.pb
-done
-```
-
-If Essentia lives in a virtualenv that the `fange-essentia`
-shebang does not pick up, run it with that venv's python:
-`~/.local/share/fange/venv/bin/python ~/bin/fange-essentia ...`.
+To set up manually instead: `pip install essentia-tensorflow`
+(energy + mood + voice) or plain `pip install essentia`
+(energy only, `--no-mood`), and point `FANGE_ESSENTIA_VENV`
+at that virtualenv — or simply run the script with the
+venv's python: `~/.local/share/fange/venv/bin/python ~/bin/fange-essentia ...`.
 
 ```bash
+fange-essentia "$MUSIC" --setup --limit 2000  # one-time setup + sample
 fange-essentia "$MUSIC" --limit 2000   # spread-out sample first (dry run)
-fange-essentia "$MUSIC"                # energy + mood (dry run)
-fange-essentia "$MUSIC" --apply        # energy + mood
-fange-essentia "$MUSIC" --no-mood --apply
+fange-essentia "$MUSIC"                # energy + mood + voice (dry run)
+fange-essentia "$MUSIC" --apply        # energy + mood + voice
+fange-essentia "$MUSIC" --no-voice --apply   # skip voice detection
+fange-essentia "$MUSIC" --no-mood --apply    # energy only
 ```
 
 Energy is the maximum 3-second EBUR128 loudness — "how high does
@@ -381,6 +380,18 @@ The scores work directly in `fange-rebuild --list` numeric
 conditions, e.g. `FANGE_MOOD_PARTY_SCORE>=0.7` or
 `FANGE_ENERGY_MAX_SCORE>=-14`.
 
+Voice/instrumental detection uses the `voice_instrumental`
+MusiCNN classifier: the mean and 90th-percentile voice
+probability over the track go to `FANGE_VOCAL_SCORE` /
+`FANGE_VOCAL_P90_SCORE`, with `FANGE_VOCAL_SOURCE=essentia`
+and `FANGE_VOCAL_AUTO_CLASS` = `vocal` (mean at least 0.6),
+`instrumental` (at most 0.4), else `review`.
+`FANGE_VOCAL_BOOL` is initialised from the class only
+outside the review band and only when absent — your own
+voice decisions are never touched. `--no-voice` skips this;
+`--no-mood` skips mood *and* voice (loudness only, plain
+`essentia` package suffices).
+
 Existing values are never overwritten unless `--force` (which
 also overwrites energy values set in the dialog — use it
 deliberately). Raw features are cached in
@@ -391,6 +402,12 @@ forces re-analysis. Silent or undecodable files are reported
 and left untagged. `FANGE_CONTEXT` is not classified: from
 audio alone there is no listening-context signal beyond
 party/danceability.
+
+Runs are resumable across short sessions: every finished
+track is appended to the cache immediately, so Ctrl-C (or
+SIGTERM) is safe at any time — re-run the same command later
+and it continues where it stopped. A second instance on the
+same cache refuses to start while the first is running.
 
 ## 5.9. `fange-repair` — fix new acquisitions
 

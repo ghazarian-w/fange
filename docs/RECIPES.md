@@ -559,13 +559,17 @@ fange-rebuild "$MUSIC" "$LISTS" --jobs 12 \
 Scores from different models may not be calibrated identically.
 Add a FANGE_VOCAL_SOURCE condition when comparing a specific model.
 
-## Automatic energy and mood analysis
+## Automatic energy, mood and voice analysis
 
 `fange-essentia` (Manual 5.8b) derives `FANGE_ENERGY` from the
 maximum short-term loudness (the raw LUFS value lands in
 `FANGE_ENERGY_MAX_SCORE`), mood probabilities from Essentia
 classifiers into `FANGE_MOOD_<MOOD>_SCORE`, a derived
-`FANGE_MOOD`, and `FANGE_DANCEABILITY_SCORE`. It never
+`FANGE_MOOD`, `FANGE_DANCEABILITY_SCORE`, and a
+voice/instrumental probability into `FANGE_VOCAL_SCORE`
+(with `FANGE_VOCAL_AUTO_CLASS` = `vocal`/`instrumental`/
+`review`; `FANGE_VOCAL_BOOL` initialised only outside the
+review band, never overwriting your own values). It never
 overwrites your values: energies you set in the dialog and mood
 corrections are preserved. `--force` re-derives deliberately
 (after a threshold change, for example). Raw features are
@@ -576,6 +580,18 @@ library:
 fange-essentia "$MUSIC" --limit 3000      # sample first: loudness percentiles
 # adjust FANGE_ENERGY_LOW_LUFS / FANGE_ENERGY_HIGH_LUFS in the config
 fange-essentia "$MUSIC" --apply           # then the whole library
+```
+
+First run: `fange-essentia "$MUSIC" --setup --limit 3000`
+creates a managed virtualenv, installs Essentia and
+downloads the classifier models (CPU-only). The analysis
+itself is resumable — finished tracks land in the cache
+immediately, so you can stop anytime (Ctrl-C) and re-run the
+same command in short sessions until the library is done:
+
+```bash
+fange-essentia "$MUSIC" --setup --limit 3000   # one-time setup + sample
+fange-essentia "$MUSIC" --apply                # stop anytime; re-run to resume
 ```
 
 The automatic scores can drive playlists directly, without
@@ -592,6 +608,9 @@ fange-rebuild "$MUSIC" "$LISTS" --jobs 12 \
         'FANGE_ENERGY=low' \
     --list Danceable \
         'FANGE_DANCEABILITY_SCORE>=0.8' \
+    --list LikelyInstrumental \
+        'FANGE_VOCAL_SCORE<=0.2' \
+        'FANGE_LEVEL>=2' \
     --list LoudButRelaxed \
         'FANGE_ENERGY_MAX_SCORE>=-9' \
         'FANGE_MOOD=relaxed'

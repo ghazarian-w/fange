@@ -876,7 +876,7 @@ fange-rebuild "$MUSIC" "$LISTS" --jobs 12 \
 FANGE_EVALUATED_DATE records the latest evaluation date, not a
 complete history of ratings.
 
-Historical ratings may share an arbitrary baseline date.
+Older ratings may share an arbitrary baseline date.
 
 A track returned to Unsorted by removing its level (`fange-tag --playlist ... unset FANGE_LEVEL`) retains its date.
 
@@ -958,7 +958,7 @@ was stamped (see the Manual, §5.8).
 baseline="2026-01-01"
 
 fange-rebuild "$MUSIC" "$LISTS" --jobs 12 \
-    --list SinceMigration \
+    --list SinceBaseline \
         'FANGE_LEVEL?' \
         "FANGE_EVALUATED_DATE>$baseline"
 ```

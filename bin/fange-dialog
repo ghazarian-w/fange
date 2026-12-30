@@ -5,7 +5,7 @@ Standalone prompt used by fange-sort's dialog (song-end) mode.
 Multiple independent radio groups (Niveau / Voix / Énergie /
 Mood / Langue) with
 single-character keyboard shortcuts that also move the visible
-radio buttons, mouse support, and buttons for the legacy special
+radio buttons, mouse support, and buttons for the special
 actions (delete / restore-last / replay).
 
 Prefers GTK 4, falling back to GTK 3. Both Gtk and Gdk versions
@@ -393,7 +393,7 @@ def selected_keys(groups):
 
 
 def run_gtk3(Gtk, Gdk, target, title, preselected):
-    """Legacy Gtk.Dialog path. Returns a finish token."""
+    """Gtk 3 dialog path. Returns a finish token."""
     dialog = Gtk.Dialog(title=f"Fange — {Path(target).name}")
     dialog.set_default_size(580, -1)
     dialog.set_keep_above(True)

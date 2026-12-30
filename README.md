@@ -4,13 +4,13 @@
 
 # Fange — pan for gold in the mud
 
+**Favorites Are Not Good Enough.** That is where the name comes from.
+
 **Fange** *(French: “boue liquide et sale” — liquid, dirty mud)* is a set of command-line tools for digging through a music library and keeping the treasure.
 
-Feed it the muddy river of random music — the unrated, the half-remembered, the dogs singing in invented languages — and it helps you pan for gold: rate every track `0`–`4` right inside its audio tags, and watch the gems separate from the gravel. The good stuff surfaces as playlists; the rest sinks back to *Unsorted*, where it belongs until its day comes.
+Feed it the muddy river of random music — the unrated, the half-remembered, the live bootlegs and forgotten B-sides — and it helps you pan for gold: rate every track `0`–`4` right inside its audio tags, and watch the gems separate from the gravel. The good stuff surfaces as playlists; the rest sinks back to *Unsorted*, where it belongs until its day comes.
 
-Ratings live in the files themselves (`FANGE_*` metadata tags), playlists are regenerated from the tags whenever you want, and an optional Essentia-powered sieve measures energy, mood scores, voice and gender so you can judge the gravel faster. Built for people who listen widely and keep ruthlessly — favorites are not good enough.
-
-> Formerly `sortaudacious.sh`.
+Ratings live in the files themselves (`FANGE_*` metadata tags), playlists are regenerated from the tags whenever you want, and an optional Essentia-powered sieve measures energy, mood scores, voice and gender so you can judge the gravel faster. Built for people who listen widely and keep ruthlessly.
 
 ## Project Layout
 
@@ -21,7 +21,7 @@ Ratings live in the files themselves (`FANGE_*` metadata tags), playlists are re
 │   └── fange_tagio.py # Shared audio tag reading/writing library (mutagen)
 ├── plugins/quodlibet/ # Quod Libet event plugin (song-end rating dialog)
 ├── assets/            # Logo artwork
-├── legacy/            # Archived personal scripts kept for reference
+├── legacy/            # Personal scripts, not installed
 ├── install.sh         # Installer (symlinks or copies into PREFIX/bin)
 ├── Makefile           # Convenience targets (install, uninstall, check)
 ├── requirements.txt   # Python dependencies (mutagen)
@@ -63,8 +63,13 @@ Ensure `~/.local/bin` (or your chosen `$PREFIX/bin`) is on your `PATH`.
 | `fange-audit` | Read-only inspection and validation of embedded `FANGE_*` metadata |
 | `fange-essentia` | Automatic energy/mood/voice measurement with Essentia (optional, CPU-only, self-setting-up): energy from maximum loudness, mood/danceability/voice scores; cache-first by default (`--scan` discovers new files), resumable across sessions |
 | `fange-repair` | Repair and reconcile library metadata issues |
-| `fange-sort` | Player-independent front-end (Quod Libet + Audacious, one shortcut set): rate/delete the playing song and advance (replaces the legacy Audacious script) |
+| `fange-sort` | Player-independent front-end (Quod Libet + Audacious, one shortcut set): rate/delete the playing song and advance |
 | `fange-dialog` | GTK rating dialog used by `fange-sort` dialog mode (Niveau/Voix/Énergie/Mood/Langue radio groups + Contexte toggles; usually not run directly) |
+
+> **Network note:** `fange-essentia` installs its own virtualenv and
+> packages with `pip` (`essentia-tensorflow`, `mutagen`), and downloads
+> its classifier models from the internet, on `--setup` and on ordinary
+> runs when models are missing. Nothing else in Fange touches the network.
 
 Run most commands with `--help` for detailed usage.
 
@@ -87,13 +92,10 @@ Environment variables take precedence over the config file. Key variables:
 
 ## Player front-ends
 
-- `legacy/` — archived, not installed: `Audacious.sh` (the original
-  Audacious hotkey/dialog script, kept verbatim except renamed to call
-  Fange), `SharedFunctions`, and the one-time migration tools
-  `fange-migrate` / `fange-migrate-tags` (migration completed; kept
-  only for reference).
+- `legacy/` — personal scripts, not installed: `Audacious.sh`,
+  `SharedFunctions`, `fange-migrate` / `fange-migrate-tags`.
 - `fange-sort` — one player-independent script (Quod Libet via its CLI,
-  Audacious via `audtool`) with the two original sorting workflows and
+  Audacious via `audtool`) with two sorting workflows and
   a single shortcut set for both players. The player is chosen by, in
   order: a leading `--from-quodlibet` / `--from-audacious` argument
   (song-end hooks always pass this, so no detection is needed then),
@@ -140,9 +142,9 @@ Environment variables take precedence over the config file. Key variables:
       General) and put
       `fange-sort --from-audacious --dialog --song-ended`
       in *Command to run when Audacious starts a new song* (the field
-      the legacy script used). At that point Audacious has already
+      for this). At that point Audacious has already
       advanced to the next song, so `--song-ended` first goes back one
-      song (`--playlist-reverse`, the legacy trick): the ended song
+      song (`--playlist-reverse`): the ended song
       becomes current again, loops while the dialog is open, and is
       pinned as the target. **Repeat-one must be OFF in Audacious** —
       with it, Audacious considers the song as never ending and no

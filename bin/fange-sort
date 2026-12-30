@@ -13,12 +13,12 @@ Player selection, in order:
      no detection (and no guessing) happens then:
        Quod Libet plugin:  fange-sort --from-quodlibet --dialog --target FILE
        Audacious Song Change ("starts a new song", the field
-       the legacy script used):
+       for this):
                            fange-sort --from-audacious --dialog --song-ended
        Audacious has already advanced to the next song at that
        point, so --song-ended first runs --playlist-reverse:
        the ended song becomes current again and loops while the
-       dialog is open (the legacy trick). Repeat-one must be OFF
+       dialog is open. Repeat-one must be OFF
        in Audacious: with it, Audacious considers the song as
        never ending and no new-song event fires at all.
        (The "toward the end of a song" field also works, passing
@@ -30,7 +30,7 @@ Player selection, in order:
      running, whichever is actually playing wins; if both are
      paused, the script refuses and asks for FANGE_PLAYER.
 
-Two ways of sorting (the original Audacious workflow, unchanged):
+Two ways of sorting:
 
 1) Dialog / song-end mode -- launched when a song ends (by a
    player hook, or by hand):
@@ -90,7 +90,7 @@ class DieError(Exception):
 
 
 class RateError(Exception):
-    """Rating failure reported like the old fange-rate die()."""
+    """Rating failure, reported to the user."""
 
 
 def die(message):
@@ -128,13 +128,11 @@ ql_bin = config_value("FANGE_QUODLIBET_BIN", "quodlibet")
 aud_bin = config_value("FANGE_AUDTOOL_BIN", "audtool")
 dialog_bin_setting = get_config("FANGE_DIALOG_BIN") or ""
 dialog_bin = dialog_bin_setting or str(script_dir / "fange-dialog")
-playlist_dir = config_value("FANGE_PLAYLIST_DIR") \
-    or config_value("RFo")  # legacy fallback
+playlist_dir = config_value("FANGE_PLAYLIST_DIR")
 _xdg_state = os.environ.get("XDG_STATE_HOME") \
     or str(Path.home() / ".local" / "state")
 state_dir = config_value("FANGE_STATE_DIR", f"{_xdg_state}/fange")
-# The .log/.lock file names keep their historical "quodlibet" names
-# so existing state (logs, leisure interlock) continues seamlessly.
+# Action log and dialog lock names are part of the on-disk state.
 log_file = config_value("FANGE_LOG_FILE", f"{state_dir}/quodlibet.log")
 # The credit is defined in the Fange config
 # (FANGE_SORTED_CREDIT_SECONDS); unset means the default of
@@ -186,8 +184,8 @@ target pinned at launch and shown, only one dialog at a time):
                            hooks pass it, Audacious may pass "%f").
                            --song-ended marks a song-end hook call:
                            in Audacious without --target the script
-                           first goes back one song (--playlist-reverse,
-                           legacy behaviour) so the ended song loops
+                           first goes back one song (--playlist-reverse)
+                           so the ended song loops
                            while the dialog is open, then pins it.
                            Repeat-one must be OFF in Audacious.
 
@@ -370,7 +368,7 @@ def elapsed_seconds():
                 total = total * 60 + int(part)
             return total
     elif player == "audacious":
-        # Playback time counter, in seconds (legacy guard source).
+        # Playback time counter, in seconds.
         raw = re.sub(r"\s+", "", player_out(
             aud_bin, "--current-song-output-length-seconds"))
         if re.fullmatch(r"[0-9]+", raw):
@@ -443,7 +441,7 @@ def credit_sorted_time():
 
 
 # ------------------------------------------------------------
-# Queue/playlist removal / advancing (was: removeFromList)
+# Queue/playlist removal / advancing
 # ------------------------------------------------------------
 
 def playback_unchanged(expected):
@@ -451,7 +449,6 @@ def playback_unchanged(expected):
 
 
 def write_current():
-    # Was: current()
     title = current_title()
     if not title:
         die(f"No song is currently playing in {player}")
@@ -525,8 +522,8 @@ def aud_find_in_playlist(target):
 
 def aud_remove_from_evaluation(target):
     # TARGET is a pinned file. If it is still playing, delete its
-    # (verified) position and keep playback going (legacy
-    # removeFromList: playlist-delete + playback-play). If
+    # (verified) position and keep playback going (playlist-delete +
+    # playback-play). If
     # playback has already moved on, delete the entry by found
     # position without touching what is playing now.
     if playback_unchanged(target):
@@ -561,8 +558,7 @@ def remove_from_evaluation(fpath):
 
 # ------------------------------------------------------------
 # Rating: level + date in one protected write, standard
-# playlist upkeep _under the shared playlist lock_
-# (folded in from the former fange-rate script).
+# playlist upkeep _under the shared playlist lock_.
 # ------------------------------------------------------------
 
 def rate_song(expected, level):
@@ -1048,7 +1044,7 @@ def prompt_dialog(target="", song_ended=False):
     #   delete | restore | replay
     # Save semantics: FANGE_LEVEL is a tag like any other, but a
     # non-empty level field is the trigger for the full sorting
-    # action (exactly like the legacy dialog: the rating writes
+    # action (exactly like a full sort: the rating writes
     # FANGE_EVALUATED_DATE and updates the level playlists, the
     # song is unqueued/removed, sorting-time credit is given;
     # Voix/Energie are written first). A save with an empty level
@@ -1085,7 +1081,7 @@ def prompt_dialog(target="", song_ended=False):
 
     # Audacious song-end hook, no explicit target: the player has
     # already advanced to the NEXT song (that's what fired the
-    # hook). Go back one (--playlist-reverse, the legacy trick):
+    # hook). Go back one (--playlist-reverse):
     # the ended song becomes current again and loops while the
     # dialog is open, and is then pinned as the target. This is
     # deliberately NOT repeat-one -- with repeat-one Audacious

@@ -25,8 +25,7 @@ details, run `fange-sort --help`.
   file moves. Two identical recordings still get separate UUIDs.
 
 Nothing here is automatically kept in sync: playlists already
-loaded in a player, historical CSVs and old logs keep referring to
-old paths. Rebuild playlists after reorganizing the collection.
+loaded in a player keep referring to old paths. Rebuild playlists after reorganizing the collection.
 
 # 2. Installation and configuration
 
@@ -379,8 +378,7 @@ fange-tag --playlist "$LISTS/SomeList.m3u" --jobs 12 \
     set -- FANGE_ENERGY medium
 ```
 
-CSV voice imports from the retired `fange-enrich` are gone:
-automatic voice/energy scores now come from `fange-essentia`
+Automatic voice/energy scores come from `fange-essentia`
 (5.8b), written only when absent, so dialog/`fange-tag`
 corrections are never overwritten by it.
 
@@ -525,9 +523,7 @@ library). No backup is made: work on independent copies
 (never hard links). Filenames, conventional tags, playlists
 and CSVs are not touched.
 
-The one-time migration tools (`fange-migrate`,
-`fange-migrate-tags`) are archived under `legacy/` and are not
-installed.
+Personal scripts under `legacy/` are not installed.
 
 ---
 

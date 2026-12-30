@@ -132,7 +132,7 @@ nonempty, single-line strings. User-defined fields are allowed.
 | `FANGE_VOCAL_SCORE`, `FANGE_VOCAL_P90_SCORE` | Automatic voice scores |
 | `FANGE_VOCAL_SOURCE` | `original`, `vggish`, or `essentia` (automatic) |
 | `FANGE_VOCAL_AUTO_CLASS` | `vocal`, `instrumental`, or `review` |
-| `FANGE_MOOD` | Mood label: `happy` / `sad` / `aggressive` / `relaxed` / `party` (personal, or derived by `fange-essentia`) |
+| `FANGE_MOOD` | Personal mood label (your own vocabulary); never written automatically |
 | `FANGE_CONTEXT` | Free-text personal listening-context label |
 | `FANGE_ENERGY` | Energy label, e.g. `low` / `medium` / `high` |
 | `FANGE_ENERGY_MAX_SCORE` | Measured maximum short-term loudness (LUFS) behind `FANGE_ENERGY` |
@@ -353,10 +353,11 @@ at that virtualenv — or simply run the script with the
 venv's python: `~/.local/share/fange/venv/bin/python ~/bin/fange-essentia ...`.
 
 ```bash
-fange-essentia "$MUSIC" --setup --limit 2000  # one-time setup + sample
+fange-essentia "$MUSIC" --setup --scan --limit 2000  # one-time setup + first scan/sample
 fange-essentia "$MUSIC" --limit 2000   # spread-out sample first (dry run)
 fange-essentia "$MUSIC"                # energy + mood + voice (dry run)
 fange-essentia "$MUSIC" --apply        # energy + mood + voice
+fange-essentia "$MUSIC" --scan --apply # also discover new/changed files
 fange-essentia "$MUSIC" --no-voice --apply   # skip voice detection
 fange-essentia "$MUSIC" --no-mood --apply    # energy only
 ```
@@ -374,10 +375,12 @@ re-run with `--force`.
 Mood probabilities from five binary MusiCNN classifiers
 (happy, sad, aggressive, relaxed, party) plus danceability are
 stored as `FANGE_MOOD_<MOOD>_SCORE` and
-`FANGE_DANCEABILITY_SCORE` (0-1); `FANGE_MOOD` receives the most
-probable mood when it reaches `--mood-min-prob` (default 0.5).
-The scores work directly in `fange-rebuild --list` numeric
-conditions, e.g. `FANGE_MOOD_PARTY_SCORE>=0.7` or
+`FANGE_DANCEABILITY_SCORE` (0-1). No mood label is derived
+from them: `FANGE_MOOD` is a personal vocabulary field (your
+category list is still open) and is never written
+automatically — the scores are there to build playlists from
+meanwhile. They work directly in `fange-rebuild --list`
+numeric conditions, e.g. `FANGE_MOOD_PARTY_SCORE>=0.7` or
 `FANGE_ENERGY_MAX_SCORE>=-14`.
 
 Voice/instrumental detection uses the `voice_instrumental`
@@ -408,6 +411,13 @@ track is appended to the cache immediately, so Ctrl-C (or
 SIGTERM) is safe at any time — re-run the same command later
 and it continues where it stopped. A second instance on the
 same cache refuses to start while the first is running.
+
+By default a run does not walk the collection at all: it works
+from the feature cache of previous scans (threshold changes
+and tag passes against known tracks are nearly free). Pass
+`--scan` to discover new or changed files under ROOT and
+analyze those; after moving the library, one `--scan`
+re-matches everything by `FANGE_ID`.
 
 ## 5.9. `fange-repair` — fix new acquisitions
 

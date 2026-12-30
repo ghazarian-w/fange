@@ -564,12 +564,15 @@ Add a FANGE_VOCAL_SOURCE condition when comparing a specific model.
 `fange-essentia` (Manual 5.8b) derives `FANGE_ENERGY` from the
 maximum short-term loudness (the raw LUFS value lands in
 `FANGE_ENERGY_MAX_SCORE`), mood probabilities from Essentia
-classifiers into `FANGE_MOOD_<MOOD>_SCORE`, a derived
-`FANGE_MOOD`, `FANGE_DANCEABILITY_SCORE`, and a
-voice/instrumental probability into `FANGE_VOCAL_SCORE`
+classifiers into `FANGE_MOOD_<MOOD>_SCORE` and
+`FANGE_DANCEABILITY_SCORE`, plus a voice/instrumental
+probability into `FANGE_VOCAL_SCORE`
 (with `FANGE_VOCAL_AUTO_CLASS` = `vocal`/`instrumental`/
 `review`; `FANGE_VOCAL_BOOL` initialised only outside the
-review band, never overwriting your own values). It never
+review band, never overwriting your own values). No mood
+label is derived — `FANGE_MOOD` stays your personal field
+and is never written automatically; the probabilities above
+are measurements for playlists. It never
 overwrites your values: energies you set in the dialog and mood
 corrections are preserved. `--force` re-derives deliberately
 (after a threshold change, for example). Raw features are
@@ -577,21 +580,25 @@ cached, so re-runs and threshold changes do not re-decode the
 library:
 
 ```bash
-fange-essentia "$MUSIC" --limit 3000      # sample first: loudness percentiles
+fange-essentia "$MUSIC" --scan --limit 3000  # sample first: loudness percentiles
 # adjust FANGE_ENERGY_LOW_LUFS / FANGE_ENERGY_HIGH_LUFS in the config
 fange-essentia "$MUSIC" --apply           # then the whole library
 ```
 
-First run: `fange-essentia "$MUSIC" --setup --limit 3000`
+First run: `fange-essentia "$MUSIC" --setup --scan --limit 3000`
 creates a managed virtualenv, installs Essentia and
 downloads the classifier models (CPU-only). The analysis
 itself is resumable — finished tracks land in the cache
 immediately, so you can stop anytime (Ctrl-C) and re-run the
-same command in short sessions until the library is done:
+same command in short sessions until the library is done.
+By default runs go straight to the cache of previous scans
+and do not walk the collection again; `--scan` is only for
+picking up new or changed files:
 
 ```bash
-fange-essentia "$MUSIC" --setup --limit 3000   # one-time setup + sample
+fange-essentia "$MUSIC" --setup --scan --limit 3000   # one-time setup + first scan
 fange-essentia "$MUSIC" --apply                # stop anytime; re-run to resume
+fange-essentia "$MUSIC" --scan --apply         # after adding new files
 ```
 
 The automatic scores can drive playlists directly, without

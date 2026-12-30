@@ -7,16 +7,21 @@ scale the sorting dialog uses -- "how high does the maximum go".
 
 Mood comes from five binary MusiCNN classifiers (happy, sad,
 aggressive, relaxed, party) plus a danceability classifier.
-Probabilities are stored as FANGE_*_SCORE tags; a derived
-FANGE_MOOD is written when the highest probability reaches
---mood-min-prob. Existing tags are never overwritten unless
+Probabilities are stored as FANGE_*_SCORE measurement tags.
+No mood label is derived: FANGE_MOOD is a personal vocabulary
+field and is never written automatically. Existing tags are
+never overwritten unless
 --force is given, so corrections made in the dialog always win.
 
 Raw per-track features are cached in a CSV file (keyed by FANGE_ID
 when available, else by path+size+mtime), so changing thresholds
 or re-running the tag pass does not require re-decoding the
-library. The cache is updated even in dry-run mode; --refresh
-forces re-analysis.
+library. By default a run works purely from the cache of
+previous scans -- it does not walk the collection at all.
+Pass --scan to (re-)discover files under ROOT and analyze new
+or changed ones (that also happens automatically when there is
+no cache yet). The cache is updated even in dry-run mode;
+--refresh forces re-analysis of the known tracks.
 
 Voice presence comes from Essentia's voice_instrumental
 classifier, written into the same FANGE_VOCAL_* fields that
@@ -109,8 +114,11 @@ parser = argparse.ArgumentParser(
         "to the maximum 3-second EBUR128 loudness (LUFS) of the track. "
         "The raw value is kept in FANGE_ENERGY_MAX_SCORE. "
         "Mood probabilities are kept in FANGE_MOOD_<MOOD>_SCORE tags "
-        "and FANGE_DANCEABILITY_SCORE; FANGE_MOOD receives the most "
-        "probable mood when it reaches --mood-min-prob. "
+        "and FANGE_DANCEABILITY_SCORE. No mood label is derived: "
+        "FANGE_MOOD is a personal field, never written here. "
+        "By default the run works from the feature cache of previous "
+        "scans without walking the collection; pass --scan to "
+        "discover new or changed files under ROOT. "
         "Voice presence (voice_instrumental classifier) is kept in "
         "FANGE_VOCAL_SCORE / FANGE_VOCAL_P90_SCORE with source "
         "'essentia'; FANGE_VOCAL_BOOL is initialized (never "
@@ -126,15 +134,21 @@ parser = argparse.ArgumentParser(
     ),
 )
 
-parser.add_argument("root", type=Path)
+parser.add_argument("root", type=Path,
+                    help="music library root (walked only with --scan)")
 
 parser.add_argument("--apply", action="store_true",
                     help="write tags (default: dry run)")
 parser.add_argument("--force", action="store_true",
                     help="overwrite existing FANGE_ENERGY / mood tags "
                          "(also overwrites manual dialog values!)")
+parser.add_argument("--scan", action="store_true",
+                    help="walk ROOT, discover files, and analyze "
+                         "new/changed ones (default: work from the "
+                         "feature cache of previous scans only)")
 parser.add_argument("--refresh", action="store_true",
-                    help="ignore the feature cache and re-analyze")
+                    help="ignore cached features and re-analyze "
+                         "the known tracks")
 parser.add_argument("--no-mood", action="store_true",
                     help="energy only; do not run mood/voice "
                          "classifiers (works with plain 'essentia' "
@@ -169,9 +183,6 @@ parser.add_argument("--energy-high", type=float, default=None,
                     help="max short-term loudness at/above which "
                          "energy is 'high' (config "
                          "FANGE_ENERGY_HIGH_LUFS, default -12)")
-parser.add_argument("--mood-min-prob", type=float, default=None,
-                    help="minimum probability for derived FANGE_MOOD "
-                         "(config FANGE_MOOD_MIN_PROB, default 0.5)")
 parser.add_argument("--models-dir", default=None,
                     help="directory with the model .pb files "
                          "(config FANGE_ESSENTIA_MODELS_DIR, default "
@@ -205,12 +216,8 @@ def config_number(cli_value, key, builtin):
 
 low_cut = config_number(args.energy_low, "FANGE_ENERGY_LOW_LUFS", -21.0)
 high_cut = config_number(args.energy_high, "FANGE_ENERGY_HIGH_LUFS", -12.0)
-mood_min = config_number(args.mood_min_prob, "FANGE_MOOD_MIN_PROB", 0.5)
-
 if not low_cut < high_cut:
     parser.error("Energy low threshold must be below the high threshold")
-if not 0.0 <= mood_min <= 1.0:
-    parser.error("--mood-min-prob must be between 0 and 1")
 
 jobs = args.jobs if args.jobs is not None else (os.cpu_count() or 1)
 if jobs < 1:
@@ -799,12 +806,13 @@ def desired_tags(get, row):
     if args.force or get("FANGE_ENERGY_MAX_SCORE") is None:
         changes["FANGE_ENERGY_MAX_SCORE"] = f"{max_st:.2f}"
 
-    probabilities = {}
+    # Mood probabilities are measurement scores only. No label
+    # is derived from them: FANGE_MOOD is a personal vocabulary
+    # field and is never written here.
     for suffix, task, _index in MOOD_MODELS:
         probability = parse_probability(row.get(task))
         if probability is None:
             continue
-        probabilities[suffix.lower()] = probability
         key = f"FANGE_MOOD_{suffix}_SCORE"
         if args.force or get(key) is None:
             changes[key] = f"{probability:.3f}"
@@ -813,12 +821,6 @@ def desired_tags(get, row):
     if danceability is not None:
         if args.force or get("FANGE_DANCEABILITY_SCORE") is None:
             changes["FANGE_DANCEABILITY_SCORE"] = f"{danceability:.3f}"
-
-    if probabilities:
-        best = max(probabilities, key=probabilities.get)
-        if probabilities[best] >= mood_min:
-            if args.force or get("FANGE_MOOD") is None:
-                changes["FANGE_MOOD"] = best
 
     # Voice presence, in the same fields fange-enrich uses.
     # Written as one set (score + source + class), gated on the
@@ -850,8 +852,12 @@ def desired_tags(get, row):
 
 
 # ------------------------------------------------------------
-# Discover files and match them against the cache
+# Build the track list: discover and match against the cache
+# (--scan), or trust the cache of previous scans (default)
 # ------------------------------------------------------------
+
+cache = load_cache(cache_path)
+scan_mode = args.scan or not cache
 
 print("Mode:", "APPLY" if args.apply else "DRY RUN",
       "(feature cache is always updated)")
@@ -866,24 +872,20 @@ else:
 print(f"Feature cache:     {cache_path}")
 print(f"Energy thresholds: low <= {low_cut:.1f} LUFS, "
       f"high >= {high_cut:.1f} LUFS (max short-term loudness)")
-if use_mood:
-    print(f"Mood threshold:    derived FANGE_MOOD needs >= {mood_min:.2f}")
 print()
-print("Scanning collection...", flush=True)
+if scan_mode:
+    if cache:
+        print("Scanning collection...", flush=True)
+    else:
+        print("No previous scan in the cache -- scanning "
+              "collection...", flush=True)
+else:
+    print(f"Using feature cache ({len(cache):,} tracks from "
+          f"previous scans; --scan re-discovers the collection)",
+          flush=True)
 
-cache = load_cache(cache_path)
-
-discovered = []   # (path, stat_result)
-for directory, _, filenames in os.walk(root, onerror=problem):
-    for filename in filenames:
-        if filename.startswith(".fange-tag."):
-            continue
-        path = Path(directory) / filename
-        if path.suffix.lower() in EXTENSIONS:
-            discovered.append(path)
-
-discovered.sort(key=lambda p: str(p))
-stats["discovered"] = len(discovered)
+usable = {}       # Path -> cache row
+pending = []      # (path, key, stat_result)
 
 
 def file_identifier(path):
@@ -893,42 +895,93 @@ def file_identifier(path):
         return None
 
 
-usable = {}       # Path -> cache row
-pending = []      # (path, key, stat_result)
+def row_complete(row):
+    """Features present for everything the current flags need.
+    Freshness (size/mtime) is deliberately not checked here:
+    the cache-mode default trusts the previous scan; --scan
+    re-checks freshness during discovery."""
+    if row.get("max_st_lufs") in (None, ""):
+        return False
+    if classifier_columns() and not row_classifiers_complete(row):
+        return False
+    return True
 
-for path in discovered:
-    try:
-        stat_result = path.stat()
-    except OSError as error:
-        problem(f"STAT ERROR | {path} | {error}")
-        continue
 
-    row = None if args.refresh else cache.get(path_key(path))
-    if row_usable(row, stat_result):
-        usable[path] = row
-        stats["from_cache"] += 1
-        continue
+if scan_mode:
+    discovered = []
+    for directory, _, filenames in os.walk(root, onerror=problem):
+        for filename in filenames:
+            if filename.startswith(".fange-tag."):
+                continue
+            path = Path(directory) / filename
+            if path.suffix.lower() in EXTENSIONS:
+                discovered.append(path)
 
-    # Only now (cache miss by path) pay for reading FANGE_ID:
-    # library files that moved keep valid features under their ID.
-    identifier = None if args.refresh else file_identifier(path)
-    key = id_key(identifier) if identifier else path_key(path)
-    row = cache.get(key) if not args.refresh else None
-    if row_usable(row, stat_result):
-        usable[path] = row
-        stats["from_cache"] += 1
-        continue
+    discovered.sort(key=lambda p: str(p))
+    stats["discovered"] = len(discovered)
 
-    pending.append((path, key, stat_result))
+    for path in discovered:
+        try:
+            stat_result = path.stat()
+        except OSError as error:
+            problem(f"STAT ERROR | {path} | {error}")
+            continue
+
+        row = None if args.refresh else cache.get(path_key(path))
+        if row_usable(row, stat_result):
+            usable[path] = row
+            stats["from_cache"] += 1
+            continue
+
+        # Only now (cache miss by path) pay for reading FANGE_ID:
+        # library files that moved keep valid features under
+        # their ID.
+        identifier = None if args.refresh else file_identifier(path)
+        key = id_key(identifier) if identifier else path_key(path)
+        row = cache.get(key) if not args.refresh else None
+        if row_usable(row, stat_result):
+            usable[path] = row
+            stats["from_cache"] += 1
+            continue
+
+        pending.append((path, key, stat_result))
+else:
+    # Cache mode: no discovery, no tag reads. The previously
+    # scanned tracks (paths stored in the cache) are the
+    # universe; incomplete rows (e.g. analyzed with --no-voice,
+    # now run with voice) are completed in place.
+    stats["discovered"] = len(cache)
+    missing = 0
+    for row in sorted(cache.values(), key=lambda r: r.get("path") or ""):
+        path = Path(row.get("path") or "")
+        try:
+            stat_result = path.stat()
+        except OSError:
+            missing += 1
+            continue
+        if not args.refresh and row_complete(row):
+            usable[path] = row
+            stats["from_cache"] += 1
+        else:
+            pending.append((path, row["key"], stat_result))
+    if missing:
+        print(f"  {missing:,} cached tracks no longer exist at "
+              f"their path (run with --scan if the library moved)",
+              flush=True)
 
 if args.limit is not None and len(pending) > args.limit:
     step = len(pending) / args.limit
     picked = {int(i * step) for i in range(args.limit)}
     pending = [job for i, job in enumerate(pending) if i in picked]
 
-print(f"Discovered: {stats['discovered']:,} files | "
-      f"cached: {stats['from_cache']:,} | "
-      f"to analyze: {len(pending):,}", flush=True)
+if scan_mode:
+    print(f"Discovered: {stats['discovered']:,} files | "
+          f"cached: {stats['from_cache']:,} | "
+          f"to analyze: {len(pending):,}", flush=True)
+else:
+    print(f"In cache: {stats['discovered']:,} tracks | "
+          f"complete: {stats['from_cache']:,} | "
+          f"to analyze: {len(pending):,}", flush=True)
 
 
 # ------------------------------------------------------------
@@ -1060,42 +1113,32 @@ if loudness_values:
 print()
 print("Processing collection...", flush=True)
 
-for directory, _subdirs, filenames in os.walk(root, onerror=problem):
-    for filename in filenames:
-        if filename.startswith(".fange-tag."):
-            continue
+for path in sorted(usable, key=str):
+    row = usable[path]
 
-        path = Path(directory) / filename
-        if path.suffix.lower() not in EXTENSIONS:
-            continue
+    stats["processed"] += 1
 
-        row = usable.get(path)
-        if row is None:
-            continue
+    if stats["processed"] % 1000 == 0:
+        print(
+            f"  Processed {stats['processed']:,}"
+            f" | Changes {stats['changed']:,}",
+            flush=True,
+        )
 
-        stats["processed"] += 1
-
-        if stats["processed"] % 1000 == 0:
-            print(
-                f"  Processed {stats['processed']:,}"
-                f" | Changes {stats['changed']:,}",
-                flush=True,
-            )
-
-        try:
-            changed = update(
-                path,
-                lambda get: desired_tags(get, row),
-                dry_run=not args.apply,
-            )
-            if changed:
-                stats["changed"] += 1
-                fields.update(changed)
-            else:
-                stats["unchanged"] += 1
-        except Exception as error:
-            stats["failed"] += 1
-            problem(f"METADATA ERROR | {path} | {error}")
+    try:
+        changed = update(
+            path,
+            lambda get: desired_tags(get, row),
+            dry_run=not args.apply,
+        )
+        if changed:
+            stats["changed"] += 1
+            fields.update(changed)
+        else:
+            stats["unchanged"] += 1
+    except Exception as error:
+        stats["failed"] += 1
+        problem(f"METADATA ERROR | {path} | {error}")
 
 
 # ------------------------------------------------------------
@@ -1106,7 +1149,8 @@ print()
 print("=============== ESSENTIA REPORT ===============")
 print()
 
-print(f"Files discovered:         {stats['discovered']:9,d}")
+label = "Files discovered:" if scan_mode else "Tracks in cache:"
+print(f"{label:<26s}{stats['discovered']:9,d}")
 print(f"Analyzed this run:        {stats['analyzed']:9,d}")
 print(f"Loaded from cache:        {stats['from_cache']:9,d}")
 print(f"Files requiring changes:  {stats['changed']:9,d}")

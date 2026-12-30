@@ -54,7 +54,7 @@ credit for sorted songs; sorting still works without it.
 ## Install
 
 ```bash
-cd ~/sortaudacious.sh          # your clone of this repository
+cd ~/fange                      # your clone of this repository
 ./install.sh --prefix ~/bin    # default prefix is ~/.local
 export PATH="$HOME/bin:$PATH"
 ```

@@ -1,6 +1,14 @@
-# Fange — Favorites Are Not Good Enough
+<p align="center">
+  <img src="assets/logo.png" alt="Fange logo: a mud puddle with gold coins glinting in it" width="260">
+</p>
 
-**Fange** is a lightweight suite of command-line tools for managing multi-level music ratings (`0`–`4`) directly inside audio file metadata (`FANGE_*` tags) and keeping M3U playlists in sync with your library.
+# Fange — pan for gold in the mud
+
+**Fange** *(French: “boue liquide et sale” — liquid, dirty mud)* is a set of command-line tools for digging through a music library and keeping the treasure.
+
+Feed it the muddy river of random music — the unrated, the half-remembered, the dogs singing in invented languages — and it helps you pan for gold: rate every track `0`–`4` right inside its audio tags, and watch the gems separate from the gravel. The good stuff surfaces as playlists; the rest sinks back to *Unsorted*, where it belongs until its day comes.
+
+Ratings live in the files themselves (`FANGE_*` metadata tags), playlists are regenerated from the tags whenever you want, and an optional Essentia-powered sieve measures energy, mood scores, voice and gender so you can judge the gravel faster. Built for people who listen widely and keep ruthlessly — favorites are not good enough.
 
 > Formerly `sortaudacious.sh`.
 
@@ -11,6 +19,8 @@
 ├── bin/               # Executable fange-* commands
 ├── lib/
 │   └── fange_tagio.py # Shared audio tag reading/writing library (mutagen)
+├── plugins/quodlibet/ # Quod Libet event plugin (song-end rating dialog)
+├── assets/            # Logo artwork
 ├── legacy/            # Archived personal scripts kept for reference
 ├── install.sh         # Installer (symlinks or copies into PREFIX/bin)
 ├── Makefile           # Convenience targets (install, uninstall, check)

@@ -51,7 +51,7 @@ Ensure `~/.local/bin` (or your chosen `$PREFIX/bin`) is on your `PATH`.
 | `fange-tag` | Low-level `get`, `set`, and `unset` for embedded `FANGE_*` metadata tags |
 | `fange-rate` | Rate a track (`0`–`4`), stamp `FANGE_EVALUATED_DATE`, and update playlists |
 | `fange-unsort` | Remove `FANGE_LEVEL` from every track listed in an `.m3u` playlist |
-| `fange-rebuild` | Rebuild M3U playlists from embedded `FANGE_*` metadata in a music directory |
+| `fange-rebuild` | Rebuild M3U playlists from embedded `FANGE_*` metadata in a music directory; optionally imports them all into Audacious or Quod Libet (`--import-to`, or an interactive prompt after the rebuild) |
 | `fange-identify` | Assign persistent `FANGE_ID` UUIDs to audio files missing one |
 | `fange-audit` | Read-only inspection and validation of embedded `FANGE_*` metadata |
 | `fange-enrich` | Bulk-apply metadata (e.g. evaluation dates, vocal scores) from CSV/options |
@@ -70,7 +70,7 @@ Paths are never hardcoded. Set them in `~/.config/fange/config` (see
 Environment variables take precedence over the config file. Key variables:
 `FANGE_PLAYLIST_DIR`, `FANGE_MUSIC_DIR`, `FANGE_BACKUP_DIR`,
 `FANGE_STATE_DIR`, `FANGE_MIN_PLAY_SECONDS`,
-`FANGE_SORTED_CREDIT_SECONDS`.
+`FANGE_SORTED_CREDIT_SECONDS`, `FANGE_REBUILD_IMPORT_TO`.
 
 ## Player front-ends
 
@@ -134,7 +134,8 @@ Environment variables take precedence over the config file. Key variables:
   Sorted songs are removed from the evaluation queue/playlist
   (Quod Libet `--unqueue`, Audacious playlist delete), so they
   cannot come up again in the sorting session; level playlists
-  are regenerated from tags with `fange-rebuild`. `--restore-last`
+  are regenerated from tags with `fange-rebuild` (which can also
+  import them into either player right away). `--restore-last`
   puts the last sorted song back and plays it, so it can be
   re-heard and re-sorted. Every
   sorted/deleted song credits sorting time via

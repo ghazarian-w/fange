@@ -37,3 +37,12 @@
 # state (and the counting). Default is 30 seconds per song;
 # set empty to disable the credit.
 FANGE_SORTED_CREDIT_SECONDS="30"
+#
+# After fange-rebuild generates the playlists, optionally import
+# them all into a player right away (audacious: new named
+# playlist tabs via audtool; quodlibet: native .xspf playlists).
+# Unset = ask interactively after a rebuild (skipped when there
+# is no terminal). CLI flag: --import-to=audacious|quodlibet|none
+# FANGE_REBUILD_IMPORT_TO="audacious"
+# FANGE_QUODLIBET_BIN="quodlibet"
+# FANGE_QUODLIBET_PLAYLIST_DIR="$HOME/.config/quodlibet/playlists"

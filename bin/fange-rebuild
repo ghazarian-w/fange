@@ -10,6 +10,7 @@ die() {
 usage='Usage:
   fange-rebuild MUSIC_DIRECTORY [PLAYLIST_DIRECTORY]
                 [--jobs N]
+                [--import-to=audacious|quodlibet|none]
                 [--list NAME CONDITION ...] ...'
 
 # ------------------------------------------------------------
@@ -28,18 +29,22 @@ shift
 
 [[ $root != / ]] || die "Refusing to scan filesystem root"
 
+# The config is always loaded: besides the playlist directory it
+# may define the optional post-rebuild import target and the
+# player binaries. A positional PLAYLIST_DIRECTORY still wins
+# over FANGE_PLAYLIST_DIR.
+config_file="${FANGE_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/fange/config}"
+if [[ -r $config_file ]]; then
+    # shellcheck disable=SC1090
+    source "$config_file" || die "Cannot load config: $config_file"
+fi
+
 if (( $# )) && [[ $1 != -* ]]; then
 
     out=$1
     shift
 
 else
-
-    config_file="${FANGE_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/fange/config}"
-    if [[ -r $config_file ]]; then
-        # shellcheck disable=SC1090
-        source "$config_file" || die "Cannot load config: $config_file"
-    fi
 
     out="${FANGE_PLAYLIST_DIR:-${RFo:-}}"
     [[ -n $out ]] ||
@@ -52,6 +57,46 @@ fi
 out=$(realpath -e -- "$out")
 
 # ------------------------------------------------------------
+# Optional import of the rebuilt playlists into a player.
+# --import-to is a fange-rebuild (bash) option, so it is
+# stripped here; everything else is passed to the generator.
+# ------------------------------------------------------------
+
+import_to="${FANGE_REBUILD_IMPORT_TO:-}"
+rebuild_args=()
+
+while (( $# )); do
+    case $1 in
+        --import-to)
+            (( $# >= 2 )) || die "Missing value for --import-to"
+            import_to=$2
+            shift 2
+            ;;
+        --import-to=*)
+            import_to=${1#--import-to=}
+            shift
+            ;;
+        *)
+            rebuild_args+=("$1")
+            shift
+            ;;
+    esac
+done
+
+import_to=${import_to,,}
+
+case $import_to in
+    ''|none|audacious|quodlibet) ;;
+    *)
+        die "Invalid --import-to value: $import_to (expected audacious, quodlibet, or none)"
+        ;;
+esac
+
+ql_bin="${FANGE_QUODLIBET_BIN:-quodlibet}"
+aud_bin="${FANGE_AUDTOOL_BIN:-audtool}"
+aud_selection_displayed=0
+
+# ------------------------------------------------------------
 # Lock and temporary workspace
 # ------------------------------------------------------------
 
@@ -61,7 +106,16 @@ flock -n 8 || die "Another playlist operation is running"
 
 work=$(mktemp -d -- "$out/.fange-build.XXXXXXXX")
 
-trap 'rm -rf -- "$work"' EXIT
+cleanup_rebuild() {
+    rm -rf -- "$work"
+    # If an Audacious import was interrupted, put playlist
+    # selection back to the default (playing playlist).
+    if [[ ${aud_selection_displayed:-0} == 1 ]]; then
+        "${aud_bin:-audtool}" --select-playing >/dev/null 2>&1 || true
+    fi
+}
+
+trap cleanup_rebuild EXIT
 
 # ------------------------------------------------------------
 # Filesystem inventory
@@ -81,7 +135,7 @@ find "$root" -type f \
 # Only the parent process writes playlists.
 # ------------------------------------------------------------
 
-python3 -X utf8 - "$work" "$@" <<'PYTHON'
+python3 -X utf8 - "$work" "${rebuild_args[@]}" <<'PYTHON'
 
 import argparse
 import math
@@ -537,6 +591,163 @@ print()
 PYTHON
 
 # ------------------------------------------------------------
+# Import the rebuilt playlists into a player (optional)
+#
+# Audacious: one new, named playlist tab per generated .m3u,
+# filled via audtool --playlist-addurl (which expands the
+# .m3u). Quod Libet has no CLI playlist import, so native
+# .xspf playlists are written into its playlist directory.
+# ------------------------------------------------------------
+
+import_to_audacious() {
+    local playlist='' name='' count=''
+
+    command -v "$aud_bin" >/dev/null 2>&1 || {
+        printf 'fange-rebuild: audtool not found: %s (set FANGE_AUDTOOL_BIN)\n' "$aud_bin" >&2
+        return 1
+    }
+
+    if ! count=$("$aud_bin" --number-of-playlists 2>/dev/null); then
+        printf 'fange-rebuild: Audacious is not running; start it first (the playlists are already generated in %s)\n' "$out" >&2
+        return 1
+    fi
+    [[ $count =~ ^[0-9]+$ ]] || count=0
+
+    # --select-displayed: the new tabs are built in the displayed
+    # playlist area, so a playlist that is currently playing is
+    # never disturbed. Restored to --select-playing below (and by
+    # the EXIT trap if anything fails in between).
+    "$aud_bin" --select-displayed >/dev/null 2>&1 || return 1
+    aud_selection_displayed=1
+
+    echo "Adding playlists to Audacious..."
+
+    for playlist in "${installed_playlists[@]}"; do
+        name=${playlist##*/}
+        name=${name%.m3u}
+        printf '  %s\n' "$name"
+        "$aud_bin" --new-playlist >/dev/null 2>&1 || return 1
+        "$aud_bin" --set-current-playlist-name "$name" >/dev/null 2>&1 ||
+            printf 'fange-rebuild: warning: could not name the Audacious playlist %s\n' "$name" >&2
+        "$aud_bin" --playlist-addurl "$playlist" >/dev/null 2>&1 || return 1
+    done
+
+    "$aud_bin" --select-playing >/dev/null 2>&1 || true
+    aud_selection_displayed=0
+}
+
+import_to_quodlibet() {
+    local ql_dir='' ql_status=''
+    local rc=0
+
+    command -v "$ql_bin" >/dev/null 2>&1 || {
+        printf 'fange-rebuild: Quod Libet not found: %s (set FANGE_QUODLIBET_BIN)\n' "$ql_bin" >&2
+        return 1
+    }
+
+    ql_dir="${FANGE_QUODLIBET_PLAYLIST_DIR:-}"
+    if [[ -z $ql_dir && -n ${QUODLIBET_USERDIR:-} ]]; then
+        ql_dir="$QUODLIBET_USERDIR/playlists"
+    fi
+    if [[ -z $ql_dir ]]; then
+        # Mirror Quod Libet's own user-dir logic (see
+        # quodlibet.get_user_dir): $XDG_CONFIG_HOME/quodlibet,
+        # falling back to ~/.quodlibet when only the latter exists.
+        local user_dir="${XDG_CONFIG_HOME:-$HOME/.config}/quodlibet"
+        if [[ ! -d $user_dir && -d $HOME/.quodlibet ]]; then
+            user_dir="$HOME/.quodlibet"
+        fi
+        ql_dir="$user_dir/playlists"
+    fi
+
+    mkdir -p -- "$ql_dir" || return 1
+
+    # A running Quod Libet reads its playlist library only at
+    # startup, so note whether a restart will be needed. The
+    # || true is load-bearing (see fange-sort): --status exits
+    # non-zero when Quod Libet is not running.
+    ql_status=$("$ql_bin" --status 2>/dev/null | awk 'NR == 1 { print $1 }') || true
+
+    echo "Adding playlists to Quod Libet ($ql_dir)..."
+
+    python3 -X utf8 - "$ql_dir" "${installed_playlists[@]}" <<'PYEOF'
+import os
+import sys
+import xml.etree.ElementTree as ET
+from datetime import datetime
+from pathlib import Path
+from urllib.parse import quote_from_bytes
+
+XSPF_NS = "http://xspf.org/ns/0/"
+ET.register_namespace("", XSPF_NS)
+
+ql_dir = Path(sys.argv[1])
+date = datetime.now().isoformat()
+
+for playlist in sys.argv[2:]:
+    m3u = Path(playlist)
+    name = m3u.name[:-4] if m3u.name.lower().endswith(".m3u") else m3u.stem
+
+    root = ET.Element("playlist", {"version": "1", "xmlns": XSPF_NS})
+    title = ET.SubElement(root, "title")
+    title.text = name
+    date_el = ET.SubElement(root, "date")
+    date_el.text = date
+    tracks = ET.SubElement(root, "trackList")
+
+    with m3u.open(encoding="utf-8", errors="surrogateescape") as f:
+        for raw in f:
+            path = raw.rstrip("\r\n")
+            if not path or path.startswith("#"):
+                continue
+            if not os.path.isabs(path):
+                path = os.path.join(str(m3u.parent), path)
+            track = ET.SubElement(tracks, "track")
+            location = ET.SubElement(track, "location")
+            location.text = "file://" + quote_from_bytes(os.fsencode(path))
+
+    tmp = ql_dir / f".fange-{os.getpid()}-{name}.xspf.tmp"
+    ET.ElementTree(root).write(tmp, encoding="utf-8", xml_declaration=True)
+    os.replace(tmp, ql_dir / f"{name}.xspf")
+    print(f"  {name}.xspf")
+PYEOF
+    rc=$?
+
+    if (( rc != 0 )); then
+        return "$rc"
+    fi
+
+    if [[ $ql_status == playing || $ql_status == paused ]]; then
+        echo "Note: Quod Libet is already running and will not reload its playlists; restart it to see the rebuilt playlists."
+    fi
+}
+
+choose_import_player() {
+    # An explicit --import-to / FANGE_REBUILD_IMPORT_TO wins;
+    # otherwise ask, but only on a real terminal (piped runs
+    # simply skip the import).
+    local answer=''
+
+    [[ -n $import_to ]] && return 0
+    [[ -t 0 && -t 1 ]] || return 0
+
+    printf '\nAdd all rebuilt playlists to a player now? [A]udacious / [Q]uod Libet / [N]one: '
+    IFS= read -r answer || {
+        import_to=none
+        return 0
+    }
+
+    answer=${answer,,}
+    answer=${answer//[[:space:]]/}
+
+    case $answer in
+        a|audacious)       import_to=audacious ;;
+        q|ql|quodlibet)    import_to=quodlibet ;;
+        *)                 import_to=none ;;
+    esac
+}
+
+# ------------------------------------------------------------
 # Install generated playlists
 #
 # Validate destinations before replacing anything.
@@ -566,6 +777,8 @@ done
 printf '%-32s %10s\n' "Playlist" "Tracks"
 printf '%s\n' '-------------------------------------------'
 
+installed_playlists=()
+
 for source in "${generated[@]}"; do
 
     name=${source##*/}
@@ -574,9 +787,22 @@ for source in "${generated[@]}"; do
 
     mv -fT -- "$source" "$out/$name"
 
+    installed_playlists+=("$out/$name")
+
     printf '%-32s %10d\n' "$name" "$tracks"
 
 done
 
 echo
 echo "Playlists generated in: $out"
+
+choose_import_player
+
+case $import_to in
+    audacious)
+        import_to_audacious || exit 1
+        ;;
+    quodlibet)
+        import_to_quodlibet || exit 1
+        ;;
+esac

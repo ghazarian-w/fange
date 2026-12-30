@@ -1080,6 +1080,25 @@ else:
               f"their path (run with --scan if the library moved)",
               flush=True)
 
+if scan_mode and pending:
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    write_header = not cache_path.is_file() or cache_path.stat().st_size == 0
+    with open(cache_path, "a", encoding="utf-8", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=CACHE_FIELDS)
+        if write_header:
+            writer.writeheader()
+        for path, key, stat_result in pending:
+            row = {column: "" for column in CACHE_FIELDS}
+            row.update({
+                "key": key,
+                "path": str(path),
+                "size": stat_result.st_size,
+                "mtime_ns": stat_result.st_mtime_ns,
+            })
+            writer.writerow(row)
+            cache[key] = row
+        stream.flush()
+
 if args.limit is not None and len(pending) > args.limit:
     step = len(pending) / args.limit
     picked = {int(i * step) for i in range(args.limit)}

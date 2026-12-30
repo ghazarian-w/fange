@@ -1,5 +1,7 @@
 # Fange configuration file
-# Copy to ~/.config/fange/config (or point FANGE_CONFIG at another file).
+# Copy to ~/.config/fange/config or ~/.config/fange/fange.conf
+# (or point FANGE_CONFIG at another file). If both exist, "config" wins
+# on conflicting keys.
 # All values can also be set as environment variables or overridden via CLI flags.
 
 # Default directory containing M3U playlists (used by fange-sort, fange-rebuild)

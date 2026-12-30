@@ -84,6 +84,11 @@ cp config/fange.conf.example ~/.config/fange/config
 $EDITOR ~/.config/fange/config
 ```
 
+`~/.config/fange/fange.conf` is accepted as an alias for
+`~/.config/fange/config` (with `XDG_CONFIG_HOME` respected). If both
+exist, keys in `config` take precedence; `FANGE_CONFIG` points at a
+single explicit file instead.
+
 Key variables:
 
 | Variable | Used by | Meaning |

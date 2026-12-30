@@ -804,6 +804,28 @@ fange-rebuild "$MUSIC" "$LISTS" --jobs 12 \
         'FANGE_ENERGY=high'
 ```
 
+## Female vocals
+
+```bash
+fange-rebuild "$MUSIC" "$LISTS" --jobs 12 \
+    --list FemaleVocals \
+        'FANGE_LEVEL>=2' \
+        'FANGE_GENDER_AUTO_CLASS=female'
+```
+
+(Gender tags exist only on vocal-classified tracks; see the
+Manual, 5.8b.)
+
+## French vocals
+
+```bash
+fange-rebuild "$MUSIC" "$LISTS" --jobs 12 \
+    --list FrenchVocals \
+        'FANGE_LEVEL>=2' \
+        'FANGE_LANGUAGE=fr' \
+        'FANGE_VOCAL_BOOL=true'
+```
+
 ## Walking alone at night
 
 ```bash

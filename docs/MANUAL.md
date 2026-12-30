@@ -130,8 +130,11 @@ nonempty, single-line strings. User-defined fields are allowed.
 | `FANGE_VOCAL_SCORE`, `FANGE_VOCAL_P90_SCORE` | Automatic voice scores |
 | `FANGE_VOCAL_SOURCE` | `original`, `vggish`, or `essentia` (automatic) |
 | `FANGE_VOCAL_AUTO_CLASS` | `vocal`, `instrumental`, or `review` |
+| `FANGE_GENDER_SCORE` | Automatic P(female) vocal-gender probability 0–1 (`fange-essentia`; vocal-classified tracks only) |
+| `FANGE_GENDER_AUTO_CLASS` | `female`, `male`, or `review` (same band as voice) |
 | `FANGE_MOOD` | Personal mood label, set manually (the dialog's Mood group); never written automatically |
 | `FANGE_CONTEXT` | Personal listening-context labels — the one multi-valued field (the dialog's Contexte toggles); never written automatically |
+| `FANGE_LANGUAGE` | Lyrics language, set manually (the dialog's Langue group); never written automatically |
 | `FANGE_ENERGY` | Energy label, e.g. `low` / `medium` / `high` |
 | `FANGE_ENERGY_MAX_SCORE` | Measured maximum short-term loudness (LUFS) behind `FANGE_ENERGY` |
 | `FANGE_MOOD_<MOOD>_SCORE`, `FANGE_DANCEABILITY_SCORE` | Automatic mood/danceability probabilities 0–1 (`fange-essentia`) |
@@ -195,21 +198,24 @@ fange-sort --from-audacious --dialog --song-ended
   `FANGE_MIN_PLAY_SECONDS` (default 5 s). Dialog mode has no
   guard — the song just ended. Only one dialog exists at a
   time; any new invocation dismisses a previous one.
-- The dialog has four radio groups — *Niveau* `0`–`4`, *Voix*
+- The dialog has five radio groups — *Niveau* `0`–`4`, *Voix*
   Oui/Non (`o`/`n`), *Énergie* Basse/Moyenne/Haute (`b`/`m`/`h`),
-  and *Mood* (manual mood label: happy, sad, aggressive,
-  relaxed, party, battle, goofy, imposing; mouse/arrow keys
-  only, no letter shortcuts) — each with `—` = leave that tag
-  untouched. Below them, *Contexte* toggles set the
-  multi-valued `FANGE_CONTEXT` (travail, public, exercice,
-  détente, appréciation, eros — check any combination;
-  unchecking all and saving clears the field). Existing
-  values are preselected, and keyboard focus always starts
-  on *Niveau*, so the arrows adjust the level first. Saving
-  with a level performs the full sort; saving with `—`
-  only updates Voix/Énergie/Mood/Contexte. Enter saves, Esc
-  ignores. Battle/goofy/imposing are manual-only: no mood
-  or context label is ever derived from the scores.
+  *Mood* (manual mood label: happy, sad, aggressive, relaxed,
+  party, battle, goofy, imposing) and *Langue* (manual lyrics
+  language: en, fr, jp, ko, it, es, pt, de, nl, latin, null
+  for purposely made-up words, dog for sung-by-dogs). Mood
+  and Langue are mouse/arrow keys only, no letter shortcuts.
+  Each group has `—` = leave that tag untouched. Below them,
+  *Contexte* toggles set the multi-valued `FANGE_CONTEXT`
+  (travail, public, exercice, détente, appréciation, eros,
+  lecture, soirée — check any combination; unchecking all
+  and saving clears the field). Existing values are
+  preselected, and keyboard focus always starts on *Niveau*,
+  so the arrows adjust the level first. Saving with a level
+  performs the full sort; saving with `—` only updates
+  Voix/Énergie/Mood/Langue/Contexte. Enter saves, Esc
+  ignores. Battle/goofy/imposing are manual-only: no mood,
+  language or context label is ever derived from the scores.
 - A sorted song is removed from the queue/playlist until
   `--restore-last`. Every sorted/deleted song credits
   `FANGE_SORTED_CREDIT_SECONDS` (default 30) via
@@ -436,8 +442,20 @@ and `FANGE_VOCAL_AUTO_CLASS` = `vocal` (mean at least 0.6),
 `FANGE_VOCAL_BOOL` is initialised from the class only
 outside the review band and only when absent — your own
 voice decisions are never touched. `--no-voice` skips this;
-`--no-mood` skips mood *and* voice (loudness only, plain
-`essentia` package suffices).
+`--no-mood` skips mood, voice *and* gender (loudness only,
+plain `essentia` package suffices).
+
+Vocal gender uses the `gender` MusiCNN classifier (trained
+on vocal music): `FANGE_GENDER_SCORE` is the probability of
+a female voice, with `FANGE_GENDER_AUTO_CLASS` = `female`
+(at least 0.6), `male` (at most 0.4), else `review`. Gender
+tags are written only for tracks not classified
+instrumental (voice mean above 0.4, or a definitive
+`FANGE_VOCAL_BOOL=true`) and with the usual
+only-if-absent/`--force` rule. Gender values are computed
+into the cache whenever mood analysis runs, but written
+only together with voice analysis — `--no-voice` caches
+them without tagging; `--no-mood` skips gender entirely.
 
 Existing values are never overwritten unless `--force` (which
 also overwrites energy values set in the dialog — use it

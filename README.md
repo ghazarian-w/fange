@@ -54,7 +54,7 @@ Ensure `~/.local/bin` (or your chosen `$PREFIX/bin`) is on your `PATH`.
 | `fange-essentia` | Automatic energy/mood/voice measurement with Essentia (optional, CPU-only, self-setting-up): energy from maximum loudness, mood/danceability/voice scores; cache-first by default (`--scan` discovers new files), resumable across sessions |
 | `fange-repair` | Repair and reconcile library metadata issues |
 | `fange-sort` | Player-independent front-end (Quod Libet + Audacious, one shortcut set): rate/delete the playing song and advance (replaces the legacy Audacious script) |
-| `fange-dialog` | GTK rating dialog used by `fange-sort` dialog mode (Niveau/Voix/Énergie/Mood radio groups + Contexte toggles; usually not run directly) |
+| `fange-dialog` | GTK rating dialog used by `fange-sort` dialog mode (Niveau/Voix/Énergie/Mood/Langue radio groups + Contexte toggles; usually not run directly) |
 
 Run most commands with `--help` for detailed usage.
 
@@ -98,20 +98,21 @@ Environment variables take precedence over the config file. Key variables:
     *Voix* (`—`, Oui, Non), *Énergie* (`—`, Basse, Moyenne, Haute),
     *Mood* (`—` plus manual mood labels: happy, sad, aggressive,
     relaxed, party, battle, goofy, imposing; mouse/arrow keys only),
-    plus *Contexte* toggle buttons (travail, public, exercice,
-    détente, appréciation, eros — any combination; `FANGE_CONTEXT`
-    is multi-valued) —
+    *Langue* (`—` plus en, fr, jp, ko, it, es, pt, de, nl, latin,
+    null, dog), plus *Contexte* toggle buttons (travail, public,
+    exercice, détente, appréciation, eros, lecture, soirée — any
+    combination; `FANGE_CONTEXT` is multi-valued) —
     with single-key shortcuts (`0`–`4`, `o`/`n`, `b`/`m`/`h`, Enter to
     save, Esc to ignore) that move the visible radio buttons, plus
     Supprimer / Restaurer dernier / Réécouter buttons. Existing tag
     values are preselected, and keyboard focus always starts on
     *Niveau*. `—` means
     "leave that metadata untouched". Saving with a level sorts the
-    song (Voix/Énergie/Mood/Contexte are written to
-    `FANGE_VOCAL_BOOL`/`FANGE_ENERGY`/`FANGE_MOOD`/`FANGE_CONTEXT`
-    together with the level);
+    song (Voix/Énergie/Mood/Langue/Contexte are written to
+    `FANGE_VOCAL_BOOL`/`FANGE_ENERGY`/`FANGE_MOOD`/`FANGE_LANGUAGE`/
+    `FANGE_CONTEXT` together with the level);
     saving with the level
-    left at `—` is tags-only: only Voix/Énergie/Mood/Contexte change,
+    left at `—` is tags-only: only Voix/Énergie/Mood/Langue/Contexte change,
     `FANGE_LEVEL` is untouched and the song is not sorted (it stays
     queued).
     *Réécouter* replays the pinned target song, even if the player
@@ -163,6 +164,8 @@ Fange stores personal metadata in standard custom tags prefixed with `FANGE_`:
 - `FANGE_LEVEL` — integer rating from `0` to `4`
 - `FANGE_EVALUATED_DATE` — ISO date (`YYYY-MM-DD`) when the track was last rated
 - `FANGE_VOCAL_*` — optional vocal classification metadata (automatic scores from `fange-essentia`)
+- `FANGE_GENDER_SCORE` / `FANGE_GENDER_AUTO_CLASS` — automatic vocal-gender probability/class (`fange-essentia`; vocal-classified tracks only)
+- `FANGE_LANGUAGE` — lyrics language, set manually in the dialog (e.g. `en`, `fr`, `jp`; `null` = made-up words)
 - `FANGE_VOCAL_BOOL` — definitive voice decision (`true`/`false`), set from the dialog's *Voix* group
 - `FANGE_ENERGY` — energy classification (`low`/`medium`/`high`), set from the dialog's *Énergie* group
 

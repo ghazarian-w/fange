@@ -27,6 +27,17 @@ Voice presence comes from Essentia's voice_instrumental
 classifier, written into the FANGE_VOCAL_* fields with source
 "essentia".
 
+Vocal gender comes from the gender classifier (classes
+female/male), written into FANGE_GENDER_SCORE (probability
+of female) and FANGE_GENDER_AUTO_CLASS (female/male/review
+at the same 0.6/0.4 band as voice) -- but only for tracks
+that are not classified instrumental (or carry a definitive
+FANGE_VOCAL_BOOL=true): the head was trained on vocal music,
+so its output on instrumental tracks is meaningless. Gender
+values are cached whenever mood analysis runs (also under
+--no-voice), but tags are written only together with voice
+analysis.
+
 Requires: pip install essentia-tensorflow (energy-only with
 plain 'essentia'), plus the model .pb files if mood/voice
 analysis is enabled (see --models-dir). If Essentia is missing,
@@ -90,6 +101,12 @@ VOICE_MODEL = ("voice_instrumental", 1)
 ALL_MODELS = [(task, idx) for _suffix, task, idx in MOOD_MODELS]
 ALL_MODELS.append(DANCEABILITY_MODEL)
 
+# gender classes are ["female", "male"] (verified against
+# the model metadata): the female probability is output
+# index 0. The head was trained on vocal music only.
+GENDER_MODEL = ("gender", 0)
+ALL_MODELS.append(GENDER_MODEL)
+
 MODEL_URL = "https://essentia.upf.edu/models/classifiers/{task}/{filename}"
 
 UNAVAILABLE = "-1"  # cache sentinel: computed, but not available
@@ -151,12 +168,13 @@ parser.add_argument("--refresh", action="store_true",
                     help="ignore cached features and re-analyze "
                          "the known tracks")
 parser.add_argument("--no-mood", action="store_true",
-                    help="energy only; do not run mood/voice "
+                    help="energy only; do not run mood/voice/gender "
                          "classifiers (works with plain 'essentia' "
                          "pip package)")
 parser.add_argument("--no-voice", action="store_true",
                     help="skip the voice_instrumental classifier "
-                         "(mood and energy still run)")
+                         "(no voice/gender tags; mood and "
+                         "energy still run)")
 parser.add_argument("--setup", action="store_true",
                     help="create/repair the managed Essentia venv "
                          "(~/.local/share/fange/venv), install "
@@ -573,11 +591,12 @@ CACHE_FIELDS = [
     "key", "path", "size", "mtime_ns",
     "max_st_lufs", "integrated_lufs", "loudness_range",
     "mood_happy", "mood_sad", "mood_aggressive", "mood_relaxed",
-    "mood_party", "danceability", "voice_mean", "voice_p90",
+    "mood_party", "danceability", "gender", "voice_mean", "voice_p90",
     "model_sig",
 ]
 
-MOOD_COLUMNS = [task for _suffix, task, _idx in MOOD_MODELS] + ["danceability"]
+MOOD_COLUMNS = [task for _suffix, task, _idx in MOOD_MODELS] \
+    + ["danceability", "gender"]
 VOICE_COLUMNS = ["voice_mean", "voice_p90"]
 
 
@@ -884,6 +903,31 @@ def desired_tags(get, row):
             if bool_value is not None and get("FANGE_VOCAL_BOOL") is None:
                 changes["FANGE_VOCAL_BOOL"] = bool_value
 
+    # Vocal gender (the FANGE_GENDER_* fields), same gating
+    # pattern as voice (written as one set, only when the
+    # score is absent), plus an applicability gate: only
+    # tracks that are not classified instrumental -- voice
+    # mean above the instrumental band, or a definitive
+    # FANGE_VOCAL_BOOL=true -- get gender tags, because the
+    # head was trained on vocal music. Score = P(female);
+    # same 0.6/0.4 band as voice.
+    if use_voice:
+        gender = parse_probability(row.get("gender"))
+        if gender is not None and (
+            args.force or get("FANGE_GENDER_SCORE") is None
+        ):
+            voice_mean = parse_probability(row.get("voice_mean"))
+            if (voice_mean is not None and voice_mean > 0.4) or \
+                    get("FANGE_VOCAL_BOOL") == "true":
+                changes["FANGE_GENDER_SCORE"] = f"{gender:.3f}"
+                if gender >= 0.6:
+                    gender_class = "female"
+                elif gender <= 0.4:
+                    gender_class = "male"
+                else:
+                    gender_class = "review"
+                changes["FANGE_GENDER_AUTO_CLASS"] = gender_class
+
     return changes
 
 
@@ -899,7 +943,8 @@ print("Mode:", "APPLY" if args.apply else "DRY RUN",
       "(feature cache is always updated)")
 
 if required_tasks():
-    print(f"Classifiers:       mood+voice+danceability from {models_dir}")
+    print(f"Classifiers:       mood+voice+gender+danceability "
+          f"from {models_dir}")
     print(f"                   ({MODEL_VERSION} models)")
     if not use_voice:
         print("Voice classifier:  disabled (--no-voice)")

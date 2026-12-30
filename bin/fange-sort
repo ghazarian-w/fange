@@ -717,38 +717,88 @@ replay_song() {
 # Dialog (song-end) mode
 # ------------------------------------------------------------
 
+pid_is_self_or_ancestor() {
+    # True if $1 is this process or one of its ancestors.
+    local pid=$1 walker=$$
+    [[ $pid =~ ^[0-9]+$ ]] || return 1
+    if ! command -v ps >/dev/null 2>&1; then
+        [[ $pid == "$$" ]]
+        return
+    fi
+    while (( walker > 1 )); do
+        [[ $walker == "$pid" ]] && return 0
+        walker=$(ps -o ppid= -p "$walker" 2>/dev/null | awk 'NR == 1 { print $1 }')
+        [[ $walker =~ ^[0-9]+$ ]] || return 1
+    done
+    [[ $walker == "$pid" ]]
+}
+
+kill_previous_dialog() {
+    # Displace the previous dialog *and its launcher*: killing
+    # only the window leaves a launcher that is busy applying an
+    # answer (or stuck) alive and holding the dialog lock, which
+    # used to make the next invocation refuse to open. Returns
+    # 0 if anything was signalled.
+    local signalled=1 holder='' holder_cmd=''
+    if command -v pkill >/dev/null 2>&1; then
+        # Match the dialog's real invocation only, so a path or
+        # command line that merely contains "fange-dialog" as a
+        # substring can never match ourselves.
+        if pkill -9 -f 'fange-dialog --target' >/dev/null 2>&1; then
+            signalled=0
+        fi
+    fi
+    if [[ -n $dialog_lock_file && -r $dialog_lock_file ]]; then
+        holder=$(head -n 1 "$dialog_lock_file" 2>/dev/null || true)
+        if [[ $holder =~ ^[0-9]+$ ]] &&
+           ! pid_is_self_or_ancestor "$holder"; then
+            # Verify it is really a fange-sort launcher before
+            # killing (a stale PID could have been recycled).
+            holder_cmd=$(tr '\0' ' ' < "/proc/$holder/cmdline" 2>/dev/null || true)
+            case $holder_cmd in
+                *fange-sort*)
+                    if kill -9 "$holder" 2>/dev/null; then
+                        signalled=0
+                    fi
+                    ;;
+            esac
+        fi
+    fi
+    return "$signalled"
+}
+
 dismiss_sorting_window() {
-    # Kill any open fange-dialog window. Called on EVERY fange-sort
-    # invocation (see main): a shortcut press dismisses a dialog
-    # left open instead of using it, and a new dialog launch
-    # replaces the previous one (latest invocation wins). The
-    # displaced dialog's launcher sees exit 137 and returns
-    # silently, so no action is ever applied twice.
-    command -v pkill >/dev/null 2>&1 || return 0
-    if pkill -9 -f 'fange-dialog' >/dev/null 2>&1; then
+    # Called on EVERY fange-sort invocation (see main): a
+    # shortcut press dismisses a dialog left open instead of
+    # using it, and a new dialog launch replaces the previous
+    # one (latest invocation wins, its intent included). The
+    # displaced launcher dies with its window, so no action is
+    # ever applied twice.
+    if kill_previous_dialog; then
         sleep 0.1
     fi
 }
 
 acquire_dialog_lock() {
-    # Only one sorting dialog at a time. Latest launch wins (as in
-    # the legacy script): if another dialog holds the lock, kill
-    # its dialog window and wait briefly for it to release.
+    # Only one sorting dialog at a time, but a new launch ALWAYS
+    # wins: if a previous dialog holds the lock, displace it
+    # (window + launcher, see kill_previous_dialog) and wait for
+    # the release. Never refuse to open: if the lock somehow
+    # stays held (e.g. a descendant inherited the lock fd), open
+    # the dialog anyway instead of dying.
     [[ -n $dialog_lock_file ]] || return 0
     mkdir -p -- "$(dirname -- "$dialog_lock_file")"
     exec 9>>"$dialog_lock_file"
-    if flock -n 9; then
-        return 0
-    fi
-    if command -v pkill >/dev/null 2>&1; then
-        pkill -9 -f 'fange-dialog' >/dev/null 2>&1 || true
-    fi
     local attempt=''
-    for attempt in {1..20}; do
-        flock -n 9 && return 0
+    for attempt in {1..50}; do
+        if flock -n 9; then
+            printf '%s\n' "$$" > "$dialog_lock_file" 2>/dev/null || true
+            return 0
+        fi
+        kill_previous_dialog || true
         sleep 0.1
     done
-    die "Another fange-sort dialog is already running"
+    printf '%s\n' 'fange-sort: previous dialog did not release its lock; opening anyway' >&2
 }
 
 dialog_failure() {
@@ -808,8 +858,10 @@ prompt_dialog() {
 
     acquire_dialog_lock
 
-    if command -v pkill >/dev/null 2>&1; then
-        pkill -9 -f 'fange-dialog' >/dev/null 2>&1 || true
+    # Clear any stray window from a displaced dialog (the lock
+    # holder recorded in the lock file is now this process, so
+    # kill_previous_dialog only removes leftover windows).
+    if kill_previous_dialog; then
         sleep 0.1
     fi
 
@@ -850,7 +902,9 @@ prompt_dialog() {
     # (silent, as before), anything else = dialog failure such as
     # missing Gtk bindings. Failures are surfaced, not swallowed.
     dialog_err=$(mktemp "${TMPDIR:-/tmp}/fange-dialog.XXXXXX")
-    selection=$("$dialog_bin" --target "$target" --title "$title" 2>"$dialog_err") ||
+    # 9>&- : the dialog must not inherit the lock fd, or it would
+    # keep the lock held even after this launcher dies.
+    selection=$("$dialog_bin" --target "$target" --title "$title" 9>&- 2>"$dialog_err") ||
         dialog_status=$?
     if (( dialog_status != 0 )); then
         err_text=$(head -n 3 "$dialog_err" | tr '\n' ' ' | sed 's/  */ /g; s/ *$//' | cut -c 1-300)

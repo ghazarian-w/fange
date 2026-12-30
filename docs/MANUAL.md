@@ -60,8 +60,7 @@ What each extra package provides:
   includes `venv`.
 
 One player is needed for sorting: Audacious (`audtool`) and/or
-Quod Libet. The `timer` command (external) receives the leisure
-credit for sorted songs; sorting still works without it.
+Quod Libet.
 
 ## Install
 
@@ -93,7 +92,6 @@ Key variables:
 | `FANGE_BACKUP_DIR` | `fange-repair` | Where replaced originals are kept |
 | `FANGE_PLAYER` | `fange-sort` | `quodlibet` or `audacious` (default: auto-detect) |
 | `FANGE_REBUILD_IMPORT_TO` | `fange-rebuild` | `audacious`, `quodlibet`, or unset (ask interactively) |
-| `FANGE_SORTED_CREDIT_SECONDS` | `fange-sort` | Seconds credited per sorted/deleted song (default: 30; empty disables) |
 | `FANGE_MIN_PLAY_SECONDS` | `fange-sort` | Hotkey guard: ignore actions until a song has played this long (default: 5) |
 
 ## Variables used in the examples
@@ -145,8 +143,8 @@ nonempty, single-line strings. User-defined fields are allowed.
 | `FANGE_GENDER_SCORE` | Automatic P(female) vocal-gender probability 0–1 (`fange-essentia`; vocal-classified tracks only) |
 | `FANGE_GENDER_AUTO_CLASS` | `female`, `male`, or `review` (same band as voice) |
 | `FANGE_MOOD` | Personal mood label, set manually (the dialog's Mood group); never written automatically |
-| `FANGE_CONTEXT` | Personal listening-context labels — the one multi-valued field (the dialog's Contexte toggles); never written automatically |
-| `FANGE_LANGUAGE` | Lyrics language, set manually (the dialog's Langue group); never written automatically |
+| `FANGE_CONTEXT` | Personal listening-context labels — the one multi-valued field (the dialog's Context toggles); never written automatically |
+| `FANGE_LANGUAGE` | Lyrics language, set manually (the dialog's Language group); never written automatically |
 | `FANGE_ENERGY` | Energy label, e.g. `low` / `medium` / `high` |
 | `FANGE_ENERGY_MAX_SCORE` | Measured maximum short-term loudness (LUFS) behind `FANGE_ENERGY` |
 | `FANGE_MOOD_<MOOD>_SCORE`, `FANGE_DANCEABILITY_SCORE` | Automatic mood/danceability probabilities 0–1 (`fange-essentia`) |
@@ -210,28 +208,26 @@ fange-sort --from-audacious --dialog --song-ended
   `FANGE_MIN_PLAY_SECONDS` (default 5 s). Dialog mode has no
   guard — the song just ended. Only one dialog exists at a
   time; any new invocation dismisses a previous one.
-- The dialog has five radio groups — *Niveau* `0`–`4`, *Voix*
-  Oui/Non (`o`/`n`), *Énergie* Basse/Moyenne/Haute (`b`/`m`/`h`),
+- The dialog has five radio groups — *Level* `0`–`4`, *Voice*
+  Yes/No (`o`/`n`), *Energy* Low/Medium/High (`b`/`m`/`h`),
   *Mood* (manual mood label: happy, sad, aggressive, relaxed,
-  party, battle, goofy, imposing) and *Langue* (manual lyrics
+  party, battle, goofy, imposing) and *Language* (manual lyrics
   language: en, fr, jp, ko, it, es, pt, de, nl, latin, null
   for purposely made-up words, dog for sung-by-dogs). Mood
-  and Langue are mouse/arrow keys only, no letter shortcuts.
+  and Language are mouse/arrow keys only, no letter shortcuts.
   Each group has `—` = leave that tag untouched. Below them,
-  *Contexte* toggles set the multi-valued `FANGE_CONTEXT`
-  (travail, public, exercice, détente, appréciation, eros,
-  lecture, soirée — check any combination; unchecking all
+  *Context* toggles set the multi-valued `FANGE_CONTEXT`
+  (work, public, exercise, relaxation, appreciation,
+  reading, evening — check any combination; unchecking all
   and saving clears the field). Existing values are
-  preselected, and keyboard focus always starts on *Niveau*,
+  preselected, and keyboard focus always starts on *Level*,
   so the arrows adjust the level first. Saving with a level
   performs the full sort; saving with `—` only updates
-  Voix/Énergie/Mood/Langue/Contexte. Enter saves, Esc
+  Voice/Energy/Mood/Language/Context. Enter saves, Esc
   ignores. Battle/goofy/imposing are manual-only: no mood,
   language or context label is ever derived from the scores.
 - A sorted song is removed from the queue/playlist until
-  `--restore-last`. Every sorted/deleted song credits
-  `FANGE_SORTED_CREDIT_SECONDS` (default 30) via
-  `timer add-seconds`.
+  `--restore-last`.
 - Audacious song-end note: repeat-one must be **OFF**, or no
   song-end event ever fires. With `--song-ended` and no
   `--target`, the script goes back one song so the ended song
@@ -594,7 +590,7 @@ paths; re-import (or rebuild with `--import-to`).
 
 ## 6.4. Correcting classifications
 
-Prefer the `fange-sort` dialog (Voix/Énergie groups). By hand:
+Prefer the `fange-sort` dialog (Voice/Energy groups). By hand:
 
 ```bash
 fange-tag set "$song" FANGE_VOCAL_BOOL true

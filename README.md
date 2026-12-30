@@ -6,7 +6,7 @@
 
 **F.A.N.G.E.** : Favorites Are Not Good Enough
 
-**Fange** *(French: “boue liquide et sale” — liquid, dirty mud)* is a set of command-line tools for digging through a music library and keeping the treasure.
+**Fange** *(French: liquid, dirty mud)* is a set of command-line tools for digging through a music library and keeping the treasure.
 
 Feed it the muddy river of random music — the unrated, the half-remembered, the live bootlegs and forgotten B-sides — and it helps you pan for gold: rate every track `0`–`4` right inside its audio tags, and watch the gems separate from the gravel. The good stuff surfaces as playlists; the rest sinks back to *Unsorted*, where it belongs until its day comes.
 
@@ -66,7 +66,7 @@ Ensure `~/.local/bin` (or your chosen `$PREFIX/bin`) is on your `PATH`.
 | `fange-essentia` | Automatic energy/mood/voice measurement with Essentia (optional, CPU-only, self-setting-up): energy from maximum loudness, mood/danceability/voice scores; cache-first by default (`--scan` discovers new files), resumable across sessions |
 | `fange-repair` | Repair and reconcile library metadata issues |
 | `fange-sort` | Player-independent front-end (Quod Libet + Audacious, one shortcut set): rate/delete the playing song and advance |
-| `fange-dialog` | GTK rating dialog used by `fange-sort` dialog mode (Niveau/Voix/Énergie/Mood/Langue radio groups + Contexte toggles; usually not run directly) |
+| `fange-dialog` | GTK rating dialog used by `fange-sort` dialog mode (Level/Voice/Energy/Mood/Language radio groups + Context toggles; usually not run directly) |
 
 > **Network note:** `fange-essentia` installs its own virtualenv and
 > packages with `pip` (`essentia-tensorflow`, `mutagen`), and downloads
@@ -82,7 +82,7 @@ Paths are never hardcoded. Set them in `~/.config/fange/config` (see
 Environment variables take precedence over the config file. Key variables:
 `FANGE_PLAYLIST_DIR`, `FANGE_MUSIC_DIR`, `FANGE_BACKUP_DIR`,
 `FANGE_STATE_DIR`, `FANGE_MIN_PLAY_SECONDS`,
-`FANGE_SORTED_CREDIT_SECONDS`, `FANGE_REBUILD_IMPORT_TO`.
+`FANGE_REBUILD_IMPORT_TO`.
 
 ## Documentation
 
@@ -108,28 +108,28 @@ Environment variables take precedence over the config file. Key variables:
     for a song-ended plugin/hook): the GTK `fange-dialog` window with the
     target file pinned and shown, only one dialog at a time, and **no**
     minimum-played guard — the song has just ended, so it has been heard
-    in full. It has independent radio groups — *Niveau* (`—`, `0`–`4`),
-    *Voix* (`—`, Oui, Non), *Énergie* (`—`, Basse, Moyenne, Haute),
+    in full. It has independent radio groups — *Level* (`—`, `0`–`4`),
+    *Voice* (`—`, Yes, No), *Energy* (`—`, Low, Medium, High),
     *Mood* (`—` plus manual mood labels: happy, sad, aggressive,
     relaxed, party, battle, goofy, imposing; mouse/arrow keys only),
-    *Langue* (`—` plus en, fr, jp, ko, it, es, pt, de, nl, latin,
-    null, dog), plus *Contexte* toggle buttons (travail, public,
-    exercice, détente, appréciation, eros, lecture, soirée — any
+    *Language* (`—` plus en, fr, jp, ko, it, es, pt, de, nl, latin,
+    null, dog), plus *Context* toggle buttons (work, public,
+    exercise, relaxation, appreciation, reading, evening — any
     combination; `FANGE_CONTEXT` is multi-valued) —
     with single-key shortcuts (`0`–`4`, `o`/`n`, `b`/`m`/`h`, Enter to
     save, Esc to ignore) that move the visible radio buttons, plus
-    Supprimer / Restaurer dernier / Réécouter buttons. Existing tag
+    Delete / Restore last / Replay buttons. Existing tag
     values are preselected, and keyboard focus always starts on
-    *Niveau*. `—` means
+    *Level*. `—` means
     "leave that metadata untouched". Saving with a level sorts the
-    song (Voix/Énergie/Mood/Langue/Contexte are written to
+    song (Voice/Energy/Mood/Language/Context are written to
     `FANGE_VOCAL_BOOL`/`FANGE_ENERGY`/`FANGE_MOOD`/`FANGE_LANGUAGE`/
     `FANGE_CONTEXT` together with the level);
     saving with the level
-    left at `—` is tags-only: only Voix/Énergie/Mood/Langue/Contexte change,
+    left at `—` is tags-only: only Voice/Energy/Mood/Language/Context change,
     `FANGE_LEVEL` is untouched and the song is not sorted (it stays
     queued).
-    *Réécouter* replays the pinned target song, even if the player
+    *Replay* replays the pinned target song, even if the player
     has already advanced to the next one. If no dialog appears,
     `fange-sort` shows a critical notification and logs
     `DIALOG ERROR` to the action log — usually missing GTK bindings
@@ -164,11 +164,7 @@ Environment variables take precedence over the config file. Key variables:
   are regenerated from tags with `fange-rebuild` (which can also
   import them into either player right away). `--restore-last`
   puts the last sorted song back and plays it, so it can be
-  re-heard and re-sorted. Every
-  sorted/deleted song credits sorting time via
-  `timer add-seconds` (`FANGE_SORTED_CREDIT_SECONDS`, defined
-  as 30 seconds per song in the config), which maintains the
-  leisure timer.
+  re-heard and re-sorted.
 
 ## Metadata Tags
 
@@ -180,8 +176,8 @@ Fange stores personal metadata in standard custom tags prefixed with `FANGE_`:
 - `FANGE_VOCAL_*` — optional vocal classification metadata (automatic scores from `fange-essentia`)
 - `FANGE_GENDER_SCORE` / `FANGE_GENDER_AUTO_CLASS` — automatic vocal-gender probability/class (`fange-essentia`; vocal-classified tracks only)
 - `FANGE_LANGUAGE` — lyrics language, set manually in the dialog (e.g. `en`, `fr`, `jp`; `null` = made-up words)
-- `FANGE_VOCAL_BOOL` — definitive voice decision (`true`/`false`), set from the dialog's *Voix* group
-- `FANGE_ENERGY` — energy classification (`low`/`medium`/`high`), set from the dialog's *Énergie* group
+- `FANGE_VOCAL_BOOL` — definitive voice decision (`true`/`false`), set from the dialog's *Voice* group
+- `FANGE_ENERGY` — energy classification (`low`/`medium`/`high`), set from the dialog's *Energy* group
 
 ## License
 

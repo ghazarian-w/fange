@@ -4,7 +4,7 @@
 
 # Fange — pan for gold in the mud
 
-**Favorites Are Not Good Enough.** That is where the name comes from.
+**F.A.N.G.E.** : Favorites Are Not Good Enough
 
 **Fange** *(French: “boue liquide et sale” — liquid, dirty mud)* is a set of command-line tools for digging through a music library and keeping the treasure.
 

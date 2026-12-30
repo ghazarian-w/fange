@@ -25,8 +25,7 @@ details, run `fange-sort --help`.
   file moves. Two identical recordings still get separate UUIDs.
 
 Nothing here is automatically kept in sync: playlists already
-loaded in a player, historical CSVs and old logs keep referring to
-old paths. Rebuild playlists after reorganizing the collection.
+loaded in a player keep referring to old paths. Rebuild playlists after reorganizing the collection.
 
 # 2. Installation and configuration
 
@@ -40,12 +39,25 @@ the GTK dialog (`fange-dialog`) needs Python GObject bindings.
 ```bash
 # Arch Linux
 sudo pacman -S bash coreutils findutils util-linux gawk \
-    python python-mutagen ffmpeg python-gobject gtk4
+    python python-mutagen ffmpeg python-gobject gtk4 \
+    libnotify glib2 fortune-mod
 
 # Debian / Ubuntu
 sudo apt install bash coreutils findutils util-linux mawk \
-    python3 python3-mutagen ffmpeg python3-gi gir1.2-gtk-3.0
+    python3 python3-venv python3-mutagen ffmpeg python3-gi \
+    gir1.2-gtk-3.0 libnotify-bin libglib2.0-bin fortune-mod
 ```
+
+What each extra package provides:
+
+- `libnotify` / `libnotify-bin`: `notify-send`, used by `fange-sort`
+  for on-screen messages (without it, messages go to stderr).
+- `glib2` / `libglib2.0-bin`: `gio`, used by `fange-sort -D` to
+  trash the song. Deleting fails without it.
+- `fortune-mod`: optional, adds quotes to the dialog.
+- `python3-venv` (Debian/Ubuntu only): the managed Essentia
+  virtualenv cannot be created without it. Arch's `python` package
+  includes `venv`.
 
 One player is needed for sorting: Audacious (`audtool`) and/or
 Quod Libet. The `timer` command (external) receives the leisure
@@ -379,8 +391,7 @@ fange-tag --playlist "$LISTS/SomeList.m3u" --jobs 12 \
     set -- FANGE_ENERGY medium
 ```
 
-CSV voice imports from the retired `fange-enrich` are gone:
-automatic voice/energy scores now come from `fange-essentia`
+Automatic voice/energy scores come from `fange-essentia`
 (5.8b), written only when absent, so dialog/`fange-tag`
 corrections are never overwritten by it.
 
@@ -394,6 +405,16 @@ with `FANGE_ESSENTIA_VENV` or `--venv`), installs
 `essentia-tensorflow` + `mutagen` into it, downloads any
 missing classifier models, and re-runs itself from there.
 Missing models are also auto-downloaded on ordinary runs.
+
+Python version: `essentia-tensorflow` wheels are built for specific
+CPython versions. Python 3.12 is known to work. The setup tries
+`python3.12`, `python3.11`, `python3.10`, `python3.13` in that order
+and then the interpreter running the script, so install one of
+those first. On Debian/Ubuntu, `python3.12` is not the default
+interpreter on every release, so install it from your
+distribution's packages (`python3.12 python3.12-venv`) if `python3`
+is a different version. Essentia also needs the ~300 MB TensorFlow
+build, so budget the disk space.
 
 To set up manually instead: `pip install essentia-tensorflow`
 (energy + mood + voice) or plain `pip install essentia`
@@ -525,9 +546,7 @@ library). No backup is made: work on independent copies
 (never hard links). Filenames, conventional tags, playlists
 and CSVs are not touched.
 
-The one-time migration tools (`fange-migrate`,
-`fange-migrate-tags`) are archived under `legacy/` and are not
-installed.
+Personal scripts under `legacy/` are not installed.
 
 ---
 

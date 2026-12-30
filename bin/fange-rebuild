@@ -671,8 +671,7 @@ def main(argv):
         out_arg = rest[0]
         rest = rest[1:]
     else:
-        out_arg = get_config("FANGE_PLAYLIST_DIR") \
-            or get_config("RFo") or ""
+        out_arg = get_config("FANGE_PLAYLIST_DIR") or ""
         if not out_arg:
             die("Playlist directory not specified. Pass "
                 "PLAYLIST_DIRECTORY or set FANGE_PLAYLIST_DIR.")

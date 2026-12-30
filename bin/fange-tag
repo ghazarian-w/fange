@@ -21,9 +21,8 @@ BOM/CR/comments handled) or a text file with one path per line
 (--files-from -, stdin). In unset, a KEY containing * is a
 pattern expanded against the fields present on each file:
 'unset FANGE_*' removes every Fange field except FANGE_ID
-(the UUID is protected: tagio refuses to remove it; the
-manual equivalent of the retired fange-sanitize -- likewise
-'--playlist X.m3u unset FANGE_LEVEL' replaces fange-unsort).
+(the UUID is protected: tagio refuses to remove it).
+'--playlist X.m3u unset FANGE_LEVEL' clears ratings in bulk.
 
 --dry-run reports what would change and writes nothing.
 Exit codes: 0 success, 2 usage/validation/metadata error
@@ -158,7 +157,7 @@ def parse(argv):
         files = []
         keys = list(positionals)
     else:
-        # Legacy single-file shape: FILE first, rest is keys/pairs.
+        # Single-file shape: FILE first, rest is keys/pairs.
         if not positionals:
             usage()
         files = [positionals[0]]
@@ -259,7 +258,7 @@ def main(argv):
     operation, files, keys, pairs, ensure_id, dry_run, jobs, bulk = \
         parse(argv)
 
-    # Legacy single-file get: bare value, exit 3 when absent.
+    # Single-file get: bare value, exit 3 when absent.
     if operation == "get" and not bulk and len(files) == 1 \
             and len(keys) == 1:
         _path, result, error = process(

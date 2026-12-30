@@ -72,6 +72,14 @@ Environment variables take precedence over the config file. Key variables:
 `FANGE_STATE_DIR`, `FANGE_MIN_PLAY_SECONDS`,
 `FANGE_SORTED_CREDIT_SECONDS`, `FANGE_REBUILD_IMPORT_TO`.
 
+## Documentation
+
+- [Fange Manual](docs/MANUAL.md) — installation, configuration,
+  tag/playlist model, per-command reference, workflows and
+  troubleshooting.
+- [Playlist Recipe Book](docs/RECIPES.md) — the `fange-rebuild`
+  query language and extensive copy-paste playlist recipes.
+
 ## Player front-ends
 
 - `legacy/` — archived, not installed: `Audacious.sh` (the original

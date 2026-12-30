@@ -764,11 +764,12 @@ FANGE_ENERGY=low
 FANGE_ENERGY=medium
 FANGE_ENERGY=high
 
-FANGE_CONTEXT=working
-FANGE_CONTEXT=walking
-FANGE_CONTEXT=reading
-FANGE_CONTEXT=exercising
-FANGE_CONTEXT=driving
+FANGE_CONTEXT=travail
+FANGE_CONTEXT=public
+FANGE_CONTEXT=exercice
+FANGE_CONTEXT=détente
+FANGE_CONTEXT=appréciation
+FANGE_CONTEXT=eros
 ```
 
 Adapt labels to the vocabulary actually used in the collection.
@@ -791,7 +792,7 @@ fange-rebuild "$MUSIC" "$LISTS" --jobs 12 \
         'FANGE_LEVEL>=3' \
         'FANGE_VOCAL_BOOL=false' \
         'FANGE_ENERGY=low' \
-        'FANGE_CONTEXT=working'
+        'FANGE_CONTEXT=travail'
 ```
 
 ## Exercise
@@ -809,10 +810,10 @@ fange-rebuild "$MUSIC" "$LISTS" --jobs 12 \
 fange-rebuild "$MUSIC" "$LISTS" --jobs 12 \
     --list NightWalk \
         'FANGE_LEVEL>=3' \
-        'FANGE_CONTEXT=walking' \
+        'FANGE_CONTEXT=public' \
         'FANGE_MOOD=melancholic' OR \
         'FANGE_LEVEL>=3' \
-        'FANGE_CONTEXT=walking' \
+        'FANGE_CONTEXT=public' \
         'FANGE_MOOD=nostalgic'
 ```
 

@@ -45,6 +45,15 @@ def validate(key, value):
     if value is None:
         return
 
+    # A list/tuple value is a multi-valued field (currently
+    # only FANGE_CONTEXT uses this): validate every value.
+    if isinstance(value, (list, tuple)):
+        if not value:
+            raise ValueError(f"Empty value list for {key}")
+        for item in value:
+            validate(key, item)
+        return
+
     if not value or any(c in value for c in "\r\n\0"):
         raise ValueError(f"Invalid empty or multiline value: {key}")
 
@@ -147,6 +156,39 @@ class Tags:
 
         return value
 
+    def get_all(self, key):
+
+        """All values of a field, as a tuple (() when absent).
+
+        Unlike get(), multi-valued fields are supported --
+        each value must still be single-line.
+        """
+
+        field = self.field(key)
+        tags = self.audio.tags
+
+        if tags is None or field not in tags:
+            return ()
+
+        values = tags[field]
+
+        if isinstance(self.audio, MP3):
+            values = values.text
+
+        elif isinstance(self.audio, MP4):
+            values = [value.decode("utf-8") for value in values]
+
+        result = []
+
+        for value in values:
+
+            if any(c in value for c in "\r\n\0"):
+                raise ValueError(f"Invalid multiline field: {key}")
+
+            result.append(value)
+
+        return tuple(result)
+
     def keys(self):
 
         """Logical Fange keys currently present on the file."""
@@ -199,14 +241,23 @@ class Tags:
                 del tags[field]
 
             elif mp3:
+                text = list(value) if isinstance(value, (list, tuple)) \
+                    else [value]
                 tags[field] = TXXX(
                     encoding=1,
                     desc=key,
-                    text=[value]
+                    text=text
                 )
 
             elif isinstance(audio, MP4):
-                tags[field] = [MP4FreeForm(value.encode("utf-8"))]
+                items = value if isinstance(value, (list, tuple)) \
+                    else [value]
+                tags[field] = [
+                    MP4FreeForm(item.encode("utf-8")) for item in items
+                ]
+
+            elif isinstance(value, (list, tuple)):
+                tags[field] = list(value)
 
             else:
                 tags[field] = [value]
@@ -262,18 +313,37 @@ def update(path, request, dry_run=False):
         # which fields should be written.
         wanted = request(current.get)
 
-        changes = {}
+        # Normalize multi-valued fields: an empty list means
+        # removal. Comparisons use get_all so fields holding
+        # several values (FANGE_CONTEXT) work throughout.
+        normalized = {}
 
         for key, value in wanted.items():
 
+            if isinstance(value, (list, tuple)) and not value:
+                value = None
+
             validate(key, value)
+            normalized[key] = value
 
-            previous = current.get(key)
+        wanted = normalized
+        changes = {}
 
-            if previous == value:
+        def matches(previous_all, value):
+            if value is None:
+                return not previous_all
+            if isinstance(value, (list, tuple)):
+                return tuple(value) == previous_all
+            return previous_all == (value,)
+
+        for key, value in wanted.items():
+
+            previous = current.get_all(key)
+
+            if matches(previous, value):
                 continue
 
-            if key == "FANGE_ID" and previous is not None:
+            if key == "FANGE_ID" and previous:
                 raise ValueError("Refusing to replace or remove UUID")
 
             changes[key] = value
@@ -323,7 +393,7 @@ def update(path, request, dry_run=False):
             verified = Tags(temporary)
 
             for key, value in wanted.items():
-                if verified.get(key) != value:
+                if not matches(verified.get_all(key), value):
                     raise ValueError(f"Verification failed: {key}")
 
             if signature(path.lstat()) != signature(original):

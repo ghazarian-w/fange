@@ -143,6 +143,19 @@ def inspect(path):
 
             try:
 
+                if key == "FANGE_CONTEXT":
+                    # The one multi-valued field: validate
+                    # every value and keep them all.
+                    all_values = reader.get_all(key)
+                    if not all_values or any(
+                            not item.strip() for item in all_values):
+                        raise ValueError(
+                            "Empty personal metadata field")
+                    for item in all_values:
+                        validate(key, item)
+                    values[short] = list(all_values)
+                    continue
+
                 value = reader.get(key)
 
                 if value is None or not value.strip():

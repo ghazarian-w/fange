@@ -207,7 +207,15 @@ def process(job):
     try:
         if operation == "get":
             tags = Tags(path)
-            return path, {key: tags.get(key) for key in keys}, None
+            result = {}
+            for key in keys:
+                if key == "FANGE_CONTEXT":
+                    # The multi-valued field: comma-joined.
+                    values = tags.get_all(key)
+                    result[key] = ",".join(values) if values else None
+                else:
+                    result[key] = tags.get(key)
+            return path, result, None
 
         if operation == "unset":
             concrete = []

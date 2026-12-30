@@ -3,7 +3,7 @@
 
 Standalone prompt used by fange-sort's dialog (song-end) mode.
 Multiple independent radio groups (Niveau / Voix / Énergie /
-Ambiance) with
+Mood) with
 single-character keyboard shortcuts that also move the visible
 radio buttons, mouse support, and buttons for the legacy special
 actions (delete / restore-last / replay).
@@ -13,9 +13,13 @@ are pinned explicitly before import: mixing namespaces (e.g. an
 already-loaded Gdk 4.0 with a Gtk 3.0 request) is a hard error.
 
 Output contract (stdout, exactly one line on success):
-    save:<level>|<vocal>|<energy>|<mood>
-                                    e.g. save:3|true|low|party
+    save:<level>|<vocal>|<energy>|<mood>|<contexts>
+                                    e.g. save:3|true|low|party|travail
                                     empty field = leave untouched
+                                    (contexts is comma-separated;
+                                    an empty contexts field with
+                                    the field present means
+                                    explicitly no contexts)
     delete                         trash the target song
     restore                        re-enqueue the last sorted song
     replay                         replay the target song
@@ -27,6 +31,9 @@ Machine values:
     vocal   "" or true/false          -> FANGE_VOCAL_BOOL
     energy  "" or low/medium/high     -> FANGE_ENERGY
     mood    "" or a mood word         -> FANGE_MOOD
+    contexts "" or comma-joined words -> FANGE_CONTEXT
+                                    (multi-valued; absent field
+                                    in older dialogs = untouched)
 """
 
 import argparse
@@ -35,7 +42,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-# Manual mood labels for the Ambiance group: the five moods the
+# Manual mood labels for the Mood group: the five moods the
 # automatic classifiers measure, plus battle/goofy/imposing,
 # which exist only as manual labels. Keys are the mood words
 # themselves (multi-character), so the single-character
@@ -44,6 +51,13 @@ from pathlib import Path
 MOOD_VALUES = ("happy", "sad", "aggressive", "relaxed", "party",
                "battle", "goofy", "imposing")
 
+# Manual listening contexts (Contexte toggles, multi-valued
+# FANGE_CONTEXT). Stored lowercase; labels capitalized.
+# The vocabulary is open: unknown values already on a file
+# get their own toggle, and fange-tag can set others.
+CONTEXT_VALUES = ("travail", "public", "exercice", "détente",
+                  "appréciation", "eros")
+
 # (key, label) choices per group; "" is the "leave untouched" choice.
 GROUPS = [
     ("Niveau", [("", "—"), ("0", "0"), ("1", "1"), ("2", "2"),
@@ -51,7 +65,7 @@ GROUPS = [
     ("Voix", [("", "—"), ("o", "Oui"), ("n", "Non")]),
     ("Énergie", [("", "—"), ("b", "Basse"), ("m", "Moyenne"),
                  ("h", "Haute")]),
-    ("Ambiance", [("", "—")] + [(mood, mood.capitalize())
+    ("Mood", [("", "—")] + [(mood, mood.capitalize())
                                 for mood in MOOD_VALUES]),
 ]
 
@@ -83,7 +97,7 @@ def existing_keys(target):
     ~/bin install without a neighbouring lib/.
     """
     keys = ("FANGE_LEVEL", "FANGE_VOCAL_BOOL", "FANGE_ENERGY",
-            "FANGE_MOOD")
+            "FANGE_MOOD", "FANGE_CONTEXT")
     values = {}
 
     try:
@@ -93,7 +107,10 @@ def existing_keys(target):
         tags = Tags(target)
         for key in keys:
             try:
-                values[key] = tags.get(key) or ""
+                if key == "FANGE_CONTEXT":
+                    values[key] = tags.get_all(key)
+                else:
+                    values[key] = tags.get(key) or ""
             except Exception:
                 pass
     except Exception:
@@ -132,16 +149,29 @@ def existing_keys(target):
     )
     mood = values.get("FANGE_MOOD", "")
     mood_key = mood if mood in MOOD_VALUES else ""
+    raw_contexts = values.get("FANGE_CONTEXT", "")
+    if isinstance(raw_contexts, (list, tuple)):
+        contexts = tuple(raw_contexts)
+    elif raw_contexts:
+        contexts = tuple(
+            part for part in raw_contexts.split(",") if part)
+    else:
+        contexts = ()
     return (level if level in {"0", "1", "2", "3", "4"} else "",
-            vocal_key, energy_key, mood_key)
+            vocal_key, energy_key, mood_key, contexts)
 
 
-def save_output(level_key, vocal_key, energy_key, mood_key):
-    return "save:{}|{}|{}|{}".format(
+def save_output(level_key, vocal_key, energy_key, mood_key,
+                contexts=()):
+    context_text = ",".join(
+        value for value in contexts
+        if value and "," not in value and "|" not in value)
+    return "save:{}|{}|{}|{}|{}".format(
         level_key,
         VOCAL_BY_KEY.get(vocal_key, ""),
         ENERGY_BY_KEY.get(energy_key, ""),
         mood_key if mood_key in MOOD_VALUES else "",
+        context_text,
     )
 
 
@@ -237,6 +267,25 @@ def build_content(Gtk, target, title, preselected):
         buttons[chosen].set_active(True)
         groups.append(buttons)
 
+    # Contexte: independent toggles (multi-valued), not a
+    # radio group. Known contexts always shown; any other
+    # values already on the file get their own toggle too,
+    # so saving never silently drops them.
+    context_row = len(GROUPS)
+    grid.attach(Gtk.Label(label="Contexte", xalign=0),
+                0, context_row, 1, 1)
+    context_toggles = []
+    preselected_contexts = preselected[4] if len(preselected) > 4 \
+        else ()
+    extra_contexts = [value for value in preselected_contexts
+                      if value not in CONTEXT_VALUES]
+    for column, value in enumerate(
+            [*CONTEXT_VALUES, *extra_contexts], 1):
+        toggle = Gtk.CheckButton(label=value.capitalize())
+        toggle.set_active(value in preselected_contexts)
+        grid.attach(toggle, column, context_row, 1, 1)
+        context_toggles.append((value, toggle))
+
     # Keyboard focus always starts on Niveau -- the foremost
     # decision -- so the arrow keys adjust that group first,
     # whatever values the other groups already hold.
@@ -244,7 +293,7 @@ def build_content(Gtk, target, title, preselected):
 
     hint = Gtk.Label(
         label="Touches : 0–4 niveau · o/n voix · b/m/h énergie · "
-              "ambiance souris/flèches · "
+              "mood/contexte : souris · "
               "d supprimer · r réécouter · l restaurer dernier · "
               "Entrée enregistrer · Échap ignorer — = ne pas toucher",
         xalign=0,
@@ -252,7 +301,7 @@ def build_content(Gtk, target, title, preselected):
     set_wrap(hint)
     add(hint)
 
-    return outer, groups, [0], focus_button
+    return outer, groups, [0], focus_button, context_toggles
 
 
 def make_key_processor(Gdk, groups, last_group, finish):
@@ -316,6 +365,11 @@ def make_keyboard(Gdk, groups, last_group, finish):
     return keyboard
 
 
+def selected_contexts(context_toggles):
+    return tuple(value for value, toggle in context_toggles
+                 if toggle.get_active())
+
+
 def selected_keys(groups):
     return [
         next(key for key, button in group.items() if button.get_active())
@@ -339,8 +393,8 @@ def run_gtk3(Gtk, Gdk, target, title, preselected):
     )
     dialog.set_default_response(Gtk.ResponseType.OK)
 
-    outer, groups, last_group, focus_button = build_content(
-        Gtk, target, title, preselected)
+    outer, groups, last_group, focus_button, context_toggles = \
+        build_content(Gtk, target, title, preselected)
     dialog.get_content_area().add(outer)
 
     responses = {
@@ -368,7 +422,7 @@ def run_gtk3(Gtk, Gdk, target, title, preselected):
         RESPONSE_DELETE: "delete",
         RESPONSE_RESTORE: "restore",
         RESPONSE_REPLAY: "replay",
-    }.get(response, "cancel"), groups
+    }.get(response, "cancel"), groups, context_toggles
 
 
 def run_gtk4(Gtk, Gdk, target, title, preselected):
@@ -382,8 +436,8 @@ def run_gtk4(Gtk, Gdk, target, title, preselected):
     except Exception:
         pass
 
-    outer, groups, last_group, focus_button = build_content(
-        Gtk, target, title, preselected)
+    outer, groups, last_group, focus_button, context_toggles = \
+        build_content(Gtk, target, title, preselected)
 
     result = [None]
     loop = GLib.MainLoop()
@@ -445,7 +499,7 @@ def run_gtk4(Gtk, Gdk, target, title, preselected):
     if focus_button is not None:
         focus_button.grab_focus()
     loop.run()
-    return result[0] or "cancel", groups
+    return result[0] or "cancel", groups, context_toggles
 
 
 def main():
@@ -475,12 +529,16 @@ def main():
     preselected = existing_keys(target)
 
     if version == "4.0":
-        token, groups = run_gtk4(Gtk, Gdk, target, title, preselected)
+        token, groups, context_toggles = run_gtk4(
+            Gtk, Gdk, target, title, preselected)
     else:
-        token, groups = run_gtk3(Gtk, Gdk, target, title, preselected)
+        token, groups, context_toggles = run_gtk3(
+            Gtk, Gdk, target, title, preselected)
 
     if token == "ok":
-        print(save_output(*selected_keys(groups)), flush=True)
+        print(save_output(*selected_keys(groups),
+                          selected_contexts(context_toggles)),
+              flush=True)
         return 0
     if token in ("delete", "restore", "replay"):
         print(token, flush=True)

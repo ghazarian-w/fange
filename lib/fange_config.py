@@ -1,8 +1,10 @@
 """Lightweight configuration loader for Fange Python tools.
 
-Reads optional key=value pairs from:
+Reads optional key=value pairs from the first existing file among:
   1. $FANGE_CONFIG, if set
   2. ${XDG_CONFIG_HOME:-~/.config}/fange/config
+  3. ${XDG_CONFIG_HOME:-~/.config}/fange/config/fange.conf
+  4. ${XDG_CONFIG_HOME:-~/.config}/fange/fange.conf
 
 Environment variables always take precedence over the config file.
 """
@@ -11,18 +13,42 @@ import os
 from pathlib import Path
 
 
-def _config_path() -> Path:
+def _config_home() -> Path:
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    return Path(xdg).expanduser() if xdg else Path.home() / ".config"
+
+
+def config_path() -> Path:
+    """Return the config file to read.
+
+    The canonical location is ${XDG_CONFIG_HOME:-~/.config}/fange/config
+    (a file, despite the extensionless name). Common alternatives such as
+    ~/.config/fange/config/fange.conf are also accepted so a config placed
+    in a "config" directory is not silently ignored. When no candidate
+    exists, the canonical path is returned for error messages.
+    """
     explicit = os.environ.get("FANGE_CONFIG")
     if explicit:
         return Path(explicit).expanduser()
-    xdg = os.environ.get("XDG_CONFIG_HOME")
-    base = Path(xdg).expanduser() if xdg else Path.home() / ".config"
-    return base / "fange" / "config"
+    home = _config_home()
+    candidates = (
+        home / "fange" / "config",
+        home / "fange" / "config" / "fange.conf",
+        home / "fange" / "fange.conf",
+    )
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    return candidates[0]
+
+
+# Backwards-compatible alias for callers using the private name.
+_config_path = config_path
 
 
 def load_config() -> dict[str, str]:
     values: dict[str, str] = {}
-    path = _config_path()
+    path = config_path()
     if path.is_file():
         for raw_line in path.read_text(encoding="utf-8").splitlines():
             line = raw_line.strip()

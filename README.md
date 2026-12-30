@@ -77,8 +77,9 @@ Run most commands with `--help` for detailed usage.
 
 ## Configuration
 
-Paths are never hardcoded. Set them in `~/.config/fange/config` (see
-`config/fange.conf.example`), via the environment, or via CLI arguments.
+Paths are never hardcoded. Set them in the config file `~/.config/fange/config`
+(also accepted: `~/.config/fange/config/fange.conf` or `~/.config/fange/fange.conf`,
+or point `FANGE_CONFIG` at any file), via the environment, or via CLI arguments.
 Environment variables take precedence over the config file. Key variables:
 `FANGE_PLAYLIST_DIR`, `FANGE_MUSIC_DIR`, `FANGE_BACKUP_DIR`,
 `FANGE_STATE_DIR`, `FANGE_MIN_PLAY_SECONDS`,

@@ -1,8 +1,12 @@
 # Fange configuration file
-# Copy to ~/.config/fange/config (or point FANGE_CONFIG at another file).
+# Copy to ~/.config/fange/config (a plain file), or to
+# ~/.config/fange/config/fange.conf, or point FANGE_CONFIG at another file.
 # All values can also be set as environment variables or overridden via CLI flags.
 
-# Default directory containing M3U playlists (used by fange-sort, fange-rebuild)
+# Directory containing the M3U playlists. Required for fange-rebuild;
+# optional for fange-sort (when set, rating also updates the six
+# standard playlists in place; otherwise only the tags are written
+# and playlists catch up at the next rebuild).
 # FANGE_PLAYLIST_DIR="$HOME/Music/playlists"
 
 # Default music library directory (used by fange-repair)

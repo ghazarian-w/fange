@@ -54,10 +54,12 @@ Two ways of sorting:
 
 Invariant: a sorted song is removed from the evaluation queue /
 playlist, so it cannot be heard again in this sorting session,
-even on shuffle. Level playlists are regenerated from the
-embedded FANGE_LEVEL tags (fange-rebuild), not maintained here.
-Playback is only advanced if the sorted song is still the
-current one; a song that started meanwhile is never skipped.
+even on shuffle. Ratings are embedded in the file; when
+FANGE_PLAYLIST_DIR is set, the six standard M3U playlists are
+also updated in place (created by fange-rebuild), otherwise
+fange-rebuild regenerates them from the tags. Playback is only
+advanced if the sorted song is still the current one; a song
+that started meanwhile is never skipped.
 
 """
 
@@ -78,7 +80,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
 
-from fange_config import get_config, load_config
+from fange_config import config_path, get_config, load_config
 from fange_tagio import Tags, update
 
 
@@ -98,19 +100,10 @@ def die(message):
 # Configuration (config file, environment overrides it)
 # ------------------------------------------------------------
 
-def _config_path():
-    explicit = os.environ.get("FANGE_CONFIG")
-    if explicit:
-        return Path(explicit).expanduser()
-    xdg = os.environ.get("XDG_CONFIG_HOME")
-    base = Path(xdg).expanduser() if xdg else Path.home() / ".config"
-    return base / "fange" / "config"
-
-
 try:
     _file_config = load_config()
 except OSError:
-    print(f"fange-sort: Cannot load config: {_config_path()}",
+    print(f"fange-sort: Cannot load config: {config_path()}",
           file=sys.stderr)
     sys.exit(2)
 
@@ -192,7 +185,11 @@ session.
 
 Configuration (config file or environment):
   FANGE_PLAYER             quodlibet | audacious (default: auto-detect)
-  FANGE_PLAYLIST_DIR       M3U playlist directory (maintained on rating)
+  FANGE_PLAYLIST_DIR       Optional M3U playlist directory; when set, the
+                           six standard playlists are updated in place on
+                           rating (must exist: run fange-rebuild). When
+                           unset, only tags are written; regenerate the
+                           playlists with fange-rebuild.
   FANGE_STATE_DIR          Log/last state (default: ~/.local/state/fange)
   FANGE_LOG_FILE           Action log (default: $FANGE_STATE_DIR/quodlibet.log)
   FANGE_LAST_LOG           Last sorted file (default: $FANGE_STATE_DIR/Last.log)
@@ -530,7 +527,7 @@ def remove_from_evaluation(fpath):
 
 
 # ------------------------------------------------------------
-# Rating: level + date in one protected write, standard
+# Rating: level + date in one protected write; optional standard
 # playlist upkeep _under the shared playlist lock_.
 # ------------------------------------------------------------
 
@@ -542,13 +539,39 @@ def rate_song(expected, level):
     song = str(path.resolve())
     if "\n" in song or "\r" in song:
         raise RateError("Filepath cannot be represented safely in M3U")
+
+    # Embed identity and evaluation in one protected write.
+    today = date.today().isoformat()
+
+    def request(get):
+        existing = get("FANGE_ID")
+        return {
+            "FANGE_ID": existing if existing is not None
+            else str(uuid.uuid4()),
+            "FANGE_LEVEL": str(level),
+            "FANGE_EVALUATED_DATE": today,
+        }
+
+    def write_tags():
+        try:
+            update(song, request)
+        except Exception as error:
+            print(f"fange-tag: {song}: {error}", file=sys.stderr)
+            raise RateError("Could not embed evaluation metadata")
+
+    # FANGE_PLAYLIST_DIR is optional for fange-sort: when set, the six
+    # standard M3U playlists are kept in sync immediately; without it,
+    # only the tags are written and fange-rebuild regenerates the
+    # playlists from them.
     if not playlist_dir:
-        raise RateError(
-            "Playlist directory not specified. "
-            "Pass PLAYLIST_DIRECTORY or set FANGE_PLAYLIST_DIR.")
+        write_tags()
+        return
+
     out = Path(playlist_dir)
     if not out.is_dir():
-        raise RateError(f"Invalid playlist directory: {playlist_dir}")
+        raise RateError(
+            f"Invalid playlist directory: {playlist_dir} "
+            "(run fange-rebuild to create it)")
 
     lock_path = out / ".fange-playlists.lock"
     try:
@@ -587,7 +610,8 @@ def rate_song(expected, level):
                 if source.is_symlink() or not source.is_file() \
                         or not os.access(source, os.R_OK):
                     raise RateError(
-                        f"Missing or inaccessible playlist: {source}")
+                        f"Missing or inaccessible playlist: {source} "
+                        "(run fange-rebuild to create the standard playlists)")
                 lines = playlist_lines(source)
                 matches = lines.count(song)
                 # Avoid rewriting playlists already in the correct state.
@@ -611,23 +635,7 @@ def rate_song(expected, level):
             # This includes Level 0.
             stage_playlist("Unsorted.m3u", 0)
 
-            # Embed identity and evaluation in one protected write.
-            today = date.today().isoformat()
-
-            def request(get):
-                existing = get("FANGE_ID")
-                return {
-                    "FANGE_ID": existing if existing is not None
-                    else str(uuid.uuid4()),
-                    "FANGE_LEVEL": str(level),
-                    "FANGE_EVALUATED_DATE": today,
-                }
-
-            try:
-                update(song, request)
-            except Exception as error:
-                print(f"fange-tag: {song}: {error}", file=sys.stderr)
-                raise RateError("Could not embed evaluation metadata")
+            write_tags()
 
             # Publish only playlists that actually require modification.
             for name in pending:

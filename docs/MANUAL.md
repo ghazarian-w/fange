@@ -83,11 +83,23 @@ cp config/fange.conf.example ~/.config/fange/config
 $EDITOR ~/.config/fange/config
 ```
 
+The config is a plain file. Fange looks for it, in order, at:
+
+1. `$FANGE_CONFIG` (an explicit path to the file)
+2. `~/.config/fange/config`
+3. `~/.config/fange/config/fange.conf` (also accepted)
+4. `~/.config/fange/fange.conf` (also accepted)
+
+`~/.config/fange/config` is a file despite the extensionless
+name; the two `fange.conf` variants are accepted so a config
+placed in a `config/` directory is not silently ignored.
+Environment variables always take precedence over the file.
+
 Key variables:
 
 | Variable | Used by | Meaning |
 |---|---|---|
-| `FANGE_PLAYLIST_DIR` | `fange-sort`, `fange-rebuild` | Directory of the generated `.m3u` files (must exist) |
+| `FANGE_PLAYLIST_DIR` | `fange-sort`, `fange-rebuild` | Directory of the generated `.m3u` files. Required for `fange-rebuild`; optional for `fange-sort` (enables in-place playlist updates on rating) |
 | `FANGE_MUSIC_DIR` | `fange-audit`, `fange-repair` | Default music library directory |
 | `FANGE_BACKUP_DIR` | `fange-repair` | Where replaced originals are kept |
 | `FANGE_PLAYER` | `fange-sort` | `quodlibet` or `audacious` (default: auto-detect) |
@@ -289,11 +301,13 @@ Copying an identified file copies its UUID — run
 
 Prefer `fange-sort` (5.1): its hotkey/dialog modes write
 `FANGE_LEVEL`, today's `FANGE_EVALUATED_DATE` and (if missing)
-`FANGE_ID` in one protected write, then update the six
-standard playlists. The standard playlists must already exist
-(run `fange-rebuild` first). Only the standard playlists are
-updated — custom playlists need a rebuild. Silent on success;
-safe to retry.
+`FANGE_ID` in one protected write. When `FANGE_PLAYLIST_DIR` is
+set, the six standard playlists are updated in place too; they
+must already exist (run `fange-rebuild` first), and only the
+standard playlists are updated — custom playlists need a
+rebuild. Without `FANGE_PLAYLIST_DIR`, only the tags are
+written and the playlists catch up at the next rebuild.
+Silent on success; safe to retry.
 
 Manual equivalent with `fange-tag` — tags only; the playlists
 catch up at the next rebuild:

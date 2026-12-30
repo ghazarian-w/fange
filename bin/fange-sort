@@ -681,10 +681,13 @@ def rate_song(expected, level):
 DIALOG_MOODS = ("happy", "sad", "aggressive", "relaxed", "party",
                 "battle", "goofy", "imposing")
 
+DIALOG_LANGUAGES = ("en", "fr", "jp", "ko", "it", "es", "pt",
+                    "de", "nl", "latin", "null", "dog")
+
 
 def apply_extra_tags(expected, vocal, energy, mood="",
-                     contexts=None):
-    # Dialog Voix/Energie/Mood/Contexte groups: vocal
+                     contexts=None, language=""):
+    # Dialog Voix/Energie/Mood/Langue/Contexte groups: vocal
     # "true"/"false" -> FANGE_VOCAL_BOOL (the definitive
     # field), energy low/medium/high -> FANGE_ENERGY, mood
     # word -> FANGE_MOOD (manual label only; no mood label is
@@ -700,6 +703,8 @@ def apply_extra_tags(expected, vocal, energy, mood="",
         pairs["FANGE_ENERGY"] = energy
     if mood:
         pairs["FANGE_MOOD"] = mood
+    if language:
+        pairs["FANGE_LANGUAGE"] = language
     if contexts is not None:
         contexts = tuple(dict.fromkeys(contexts))
         try:
@@ -1032,12 +1037,14 @@ def prompt_dialog(target="", song_ended=False):
     # first, see below).
     #
     # Dialog output (one line):
-    #   save:<level>|<vocal>|<energy>|<mood>|<contexts>
+    #   save:<level>|<vocal>|<energy>|<mood>|<contexts>|<language>
     #                                 (empty field = untouched;
-    #                                 mood/contexts fields may be
-    #                                 absent from older dialogs;
-    #                                 an empty contexts field, when
-    #                                 present, clears FANGE_CONTEXT)
+    #                                 mood/contexts/language
+    #                                 fields may be absent from
+    #                                 older dialogs; an empty
+    #                                 contexts field, when
+    #                                 present, clears
+    #                                 FANGE_CONTEXT)
     #   delete | restore | replay
     # Save semantics: FANGE_LEVEL is a tag like any other, but a
     # non-empty level field is the trigger for the full sorting
@@ -1170,13 +1177,16 @@ def prompt_dialog(target="", song_ended=False):
             die(f"Invalid energy value from dialog: {energy}")
         if mood and mood not in DIALOG_MOODS:
             die(f"Invalid mood value from dialog: {mood}")
+        language = fields[5] if len(fields) > 5 else ""
+        if language and language not in DIALOG_LANGUAGES:
+            die(f"Invalid language value from dialog: {language}")
 
         if not level and not vocal and not energy and not mood \
-                and contexts is None:
+                and not language and contexts is None:
             return 0
 
         if not apply_extra_tags(target, vocal, energy, mood,
-                                contexts):
+                                contexts, language):
             return 1
 
         # Short summary of the other metadata updated above,
@@ -1196,12 +1206,17 @@ def prompt_dialog(target="", song_ended=False):
             if extra_desc:
                 extra_desc += " "
             extra_desc += "context=" + ",".join(contexts)
+        if language:
+            if extra_desc:
+                extra_desc += " "
+            extra_desc += f"lang={language}"
 
         if not level:
             log_action(f"TAGS-ONLY : {target} vocal={vocal} "
                        f"energy={energy} mood={mood} "
                        f"contexts="
-                       f"{','.join(contexts) if contexts else ''}")
+                       f"{','.join(contexts) if contexts else ''} "
+                       f"lang={language}")
             body = display_path(target)
             if extra_desc:
                 body += f" · {extra_desc}"

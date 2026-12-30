@@ -19,4 +19,5 @@ check:
 		esac; \
 	done
 	python3 -m py_compile lib/fange_tagio.py lib/fange_config.py
+	python3 -m py_compile plugins/quodlibet/*.py || exit 1
 	@echo "Syntax checks passed."

@@ -16,7 +16,7 @@ delMessage="DELETED"
 removeFromList(){
     audtool playlist-delete "$playlist_pos"
     echo $[$(cat $musicCount) + 1] > $musicCount
-    addToTemp $scoreMus
+    timer add-seconds $scoreMus
     audtool --playback-play
     current
 }
@@ -100,7 +100,7 @@ favoriteConservative(){
     echo FAVORITED: $fpath >> $logAudacious
     audtool --playback-play --playback-seek "$seconds_playing"
     echo $[$(cat $musicCount) + 1] > $musicCount
-    addToTemp $scoreMus
+    timer add-seconds $scoreMus
 }
 
 # Avoid accidentally deleting next song if pressed delete too late and it

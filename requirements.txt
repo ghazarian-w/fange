@@ -1,1 +1,3 @@
 mutagen>=1.46
+# Optional, only for bin/fange-essentia:
+#   pip install essentia-tensorflow  (energy + mood; see docs/MANUAL.md)

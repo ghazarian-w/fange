@@ -1,104 +1,311 @@
-#!/usr/bin/env bash
+#!/usr/bin/env python3
+"""Fange tag access: single files and bulk operations.
 
-set -euo pipefail
+Usage:
+  fange-tag get FILE KEY
+  fange-tag set FILE [--ensure-id] KEY VALUE [KEY VALUE ...]
+  fange-tag unset FILE KEY
 
-usage() {
-    printf '%s\n' \
-        'Usage:' \
-        '  fange-tag get FILE KEY' \
-        '  fange-tag unset FILE KEY' \
-        '  fange-tag set FILE [--ensure-id] KEY VALUE [KEY VALUE ...]' >&2
+Bulk forms process many files in one process (optionally in
+parallel with --jobs), instead of one program start per file:
 
-    exit 2
-}
+  fange-tag [--dry-run] [--jobs N] [--playlist M3U | --files-from LIST]
+            set FILE... -- KEY VALUE [...]
+  fange-tag [--dry-run] [--jobs N] [--playlist M3U | --files-from LIST]
+            unset FILE... -- KEY...
+  fange-tag [--playlist M3U | --files-from LIST] get FILE... -- KEY...
 
-(( $# >= 3 )) || usage
+Files come from the positional arguments, an .m3u playlist
+(relative entries resolve against the playlist's directory;
+BOM/CR/comments handled) or a text file with one path per line
+(--files-from -, stdin). In unset, a KEY containing * is a
+pattern expanded against the fields present on each file:
+'unset FANGE_*' removes every Fange field except FANGE_ID
+(the UUID is protected: tagio refuses to remove it; the
+manual equivalent of the retired fange-sanitize -- likewise
+'--playlist X.m3u unset FANGE_LEVEL' replaces fange-unsort).
 
-operation=$1
-file=$2
+--dry-run reports what would change and writes nothing.
+Exit codes: 0 success, 2 usage/validation/metadata error
+(also for bulk runs with any per-file error), 3 field absent
+(single-file get).
+"""
 
-shift 2
-
-ensure_id=0
-
-case "$operation" in
-
-    get|unset)
-        (( $# == 1 )) || usage
-        ;;
-
-    set)
-        if [[ $1 == --ensure-id ]]; then
-            ensure_id=1
-            shift
-        fi
-
-        (( $# >= 2 && $# % 2 == 0 )) || usage
-        ;;
-
-    *)
-        usage
-        ;;
-
-esac
-
-script=$(realpath -e -- "${BASH_SOURCE[0]}")
-library=${script%/*}/../lib
-
-exec python3 -X utf8 - \
-    "$library" "$operation" "$file" "$ensure_id" "$@" <<'PYTHON'
-
+import fnmatch
+import os
 import sys
+import time
 import uuid
 
-_, library, operation, filename, ensure_id, *args = sys.argv
+from multiprocessing import get_context
+from pathlib import Path
 
-sys.path.insert(0, library)
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
 
 from fange_tagio import Tags, update
 
 
-def request(get):
-
-    if operation == "unset":
-        return {args[0]: None}
-
-    changes = dict(zip(args[::2], args[1::2]))
-
-    if len(changes) * 2 != len(args):
-        raise ValueError("Duplicate metadata key")
-
-    if ensure_id == "1":
-
-        if "FANGE_ID" in changes:
-            raise ValueError("Cannot combine --ensure-id with FANGE_ID")
-
-        existing = get("FANGE_ID")
-
-        changes["FANGE_ID"] = (
-            str(uuid.uuid4()) if existing is None else existing
-        )
-
-    return changes
+USAGE = """Usage:
+  fange-tag get FILE KEY
+  fange-tag set FILE [--ensure-id] KEY VALUE [KEY VALUE ...]
+  fange-tag unset FILE KEY
+Bulk: fange-tag [--dry-run] [--jobs N] [--playlist M3U | --files-from LIST]
+      {get|set|unset} FILE... -- ..."""
 
 
-try:
-
-    if operation == "get":
-
-        value = Tags(filename).get(args[0])
-
-        if value is None:
-            sys.exit(3)
-
-        print(value)
-
-    else:
-        update(filename, request)
-
-except Exception as error:
-
-    print(f"fange-tag: {filename}: {error}", file=sys.stderr)
+def die(message):
+    print(f"fange-tag: {message}", file=sys.stderr)
     sys.exit(2)
 
-PYTHON
+
+def usage():
+    print(USAGE, file=sys.stderr)
+    sys.exit(2)
+
+
+def read_entries(source, base_dir):
+    """Paths from an .m3u-like text: one per line, blank lines
+    and #-comments skipped, BOM/CR tolerated."""
+    if source == "-":
+        text = sys.stdin.read()
+    else:
+        text = Path(source).read_text(
+            encoding="utf-8", errors="surrogateescape"
+        )
+    entries = []
+    for number, raw in enumerate(text.split("\n")):
+        line = raw[:-1] if raw.endswith("\r") else raw
+        if number == 0 and line.startswith("\ufeff"):
+            line = line[1:]
+        if not line.strip() or line.startswith("#"):
+            continue
+        path = Path(line)
+        if base_dir is not None and not path.is_absolute():
+            path = base_dir / line
+        entries.append(str(path))
+    return entries
+
+
+def parse(argv):
+    operation = None
+    separated = False
+    dry_run = False
+    ensure_id = False
+    jobs = None
+    playlist = None
+    files_from = None
+    positionals = []
+    keys = []
+
+    index = 0
+    while index < len(argv):
+        token = argv[index]
+        if separated:
+            keys.append(token)
+            index += 1
+            continue
+        if token == "--":
+            separated = True
+            index += 1
+            continue
+
+        name, separator, value = token.partition("=")
+        if name in ("--jobs", "--playlist", "--files-from"):
+            if not separator:
+                index += 1
+                if index >= len(argv):
+                    die(f"Missing value for {name}")
+                value = argv[index]
+            if name == "--jobs":
+                try:
+                    jobs = int(value)
+                except ValueError:
+                    die(f"Invalid --jobs value: {value!r}")
+                if jobs < 1:
+                    die("--jobs must be at least 1")
+            elif name == "--playlist":
+                playlist = value
+            else:
+                files_from = value
+        elif token == "--dry-run":
+            dry_run = True
+        elif token == "--ensure-id":
+            ensure_id = True
+        elif token.startswith("--"):
+            die(f"Unknown option: {token}")
+        elif operation is None:
+            if token not in ("get", "set", "unset"):
+                usage()
+            operation = token
+        else:
+            positionals.append(token)
+        index += 1
+
+    if operation is None:
+        usage()
+    if dry_run and operation == "get":
+        die("--dry-run cannot be used with get")
+    if ensure_id and operation != "set":
+        die("--ensure-id is only valid for set")
+
+    files = list(positionals)
+    pairs = []
+
+    if separated:
+        pass
+    elif playlist is not None or files_from is not None:
+        # Bulk sources without '--': positionals are keys/pairs.
+        files = []
+        keys = list(positionals)
+    else:
+        # Legacy single-file shape: FILE first, rest is keys/pairs.
+        if not positionals:
+            usage()
+        files = [positionals[0]]
+        keys = list(positionals[1:])
+
+    if playlist is not None:
+        try:
+            base = Path(playlist).resolve().parent
+            entries = read_entries(playlist, base)
+        except OSError as error:
+            die(f"{playlist}: {error}")
+        files = entries + files if separated else entries
+    if files_from is not None:
+        try:
+            entries = read_entries(files_from, None)
+        except OSError as error:
+            die(f"{files_from}: {error}")
+        files = entries + files if separated else entries
+
+    if not files:
+        usage()
+    if operation == "set":
+        if len(keys) < 2 or len(keys) % 2:
+            usage()
+        pairs = list(zip(keys[::2], keys[1::2]))
+        seen = set()
+        for key, _value in pairs:
+            if key in seen:
+                die(f"Duplicate metadata key: {key}")
+            seen.add(key)
+        if ensure_id and "FANGE_ID" in seen:
+            die("Cannot combine --ensure-id with FANGE_ID")
+    elif not keys:
+        usage()
+
+    bulk = separated or playlist is not None or files_from is not None \
+        or len(files) > 1 or len(keys) > 1
+    return operation, files, tuple(keys), tuple(pairs), \
+        ensure_id, dry_run, jobs, bulk
+
+
+def process(job):
+    """Returns (path, result, error); result depends on operation:
+    get -> {key: value-or-None}, set/unset -> set of changed keys."""
+    path, operation, keys, pairs, ensure_id, dry_run = job
+    try:
+        if operation == "get":
+            tags = Tags(path)
+            result = {}
+            for key in keys:
+                if key == "FANGE_CONTEXT":
+                    # The multi-valued field: comma-joined.
+                    values = tags.get_all(key)
+                    result[key] = ",".join(values) if values else None
+                else:
+                    result[key] = tags.get(key)
+            return path, result, None
+
+        if operation == "unset":
+            concrete = []
+            for key in keys:
+                if "*" in key or "?" in key:
+                    for present in Tags(path).keys():
+                        # Patterns never expand to the UUID: tagio
+                        # refuses to remove an existing FANGE_ID,
+                        # and a bulk pattern must not fail on it.
+                        if present != "FANGE_ID" and \
+                                fnmatch.fnmatchcase(present, key):
+                            concrete.append(present)
+                else:
+                    concrete.append(key)
+            keys = tuple(dict.fromkeys(concrete))
+
+        def request(get):
+            if operation == "unset":
+                return {key: None for key in keys}
+            changes = dict(pairs)
+            if ensure_id:
+                changes["FANGE_ID"] = get("FANGE_ID") or str(uuid.uuid4())
+            return changes
+
+        # update() takes a non-blocking directory lock (shared
+        # with the other Fange tools); parallel workers on files
+        # in the same directory can collide, so retry briefly
+        # instead of failing the file.
+        for attempt in range(100):
+            try:
+                return path, update(path, request, dry_run=dry_run), None
+            except BlockingIOError:
+                if attempt == 99:
+                    raise
+                time.sleep(0.02)
+    except Exception as error:
+        return path, None, str(error)
+
+
+def main(argv):
+    operation, files, keys, pairs, ensure_id, dry_run, jobs, bulk = \
+        parse(argv)
+
+    # Legacy single-file get: bare value, exit 3 when absent.
+    if operation == "get" and not bulk and len(files) == 1 \
+            and len(keys) == 1:
+        _path, result, error = process(
+            (files[0], operation, keys, pairs, ensure_id, dry_run)
+        )
+        if error is not None:
+            print(f"fange-tag: {files[0]}: {error}", file=sys.stderr)
+            return 2
+        value = result[keys[0]]
+        if value is None:
+            return 3
+        print(value)
+        return 0
+
+    if jobs is None:
+        jobs = min(8, os.cpu_count() or 1) if len(files) > 1 else 1
+
+    work = [
+        (path, operation, keys, pairs, ensure_id, dry_run)
+        for path in files
+    ]
+    if jobs > 1 and len(work) > 1:
+        with get_context("fork").Pool(jobs) as pool:
+            results = pool.map(process, work)
+    else:
+        results = [process(job) for job in work]
+
+    errors = 0
+    for path, result, error in results:
+        if error is not None:
+            errors += 1
+            print(f"fange-tag: {path}: {error}", file=sys.stderr)
+            continue
+        if operation == "get":
+            for key in keys:
+                value = result[key]
+                print(f"{path}\t{key}\t{value if value is not None else ''}")
+        elif dry_run and result:
+            print(f"{path}: would {operation}: "
+                  f"{', '.join(sorted(result))}")
+
+    if bulk:
+        print(f"fange-tag: processed {len(files)} file(s), "
+              f"{errors} error(s)", file=sys.stderr)
+    return 2 if errors else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

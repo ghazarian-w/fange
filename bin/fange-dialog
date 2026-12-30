@@ -1,0 +1,565 @@
+#!/usr/bin/env python3
+"""Fange GTK rating dialog.
+
+Standalone prompt used by fange-sort's dialog (song-end) mode.
+Multiple independent radio groups (Niveau / Voix / Énergie /
+Mood / Langue) with
+single-character keyboard shortcuts that also move the visible
+radio buttons, mouse support, and buttons for the legacy special
+actions (delete / restore-last / replay).
+
+Prefers GTK 4, falling back to GTK 3. Both Gtk and Gdk versions
+are pinned explicitly before import: mixing namespaces (e.g. an
+already-loaded Gdk 4.0 with a Gtk 3.0 request) is a hard error.
+
+Output contract (stdout, exactly one line on success):
+    save:<level>|<vocal>|<energy>|<mood>|<contexts>|<language>
+                                    e.g. save:3|true|low|party|travail|fr
+                                    empty field = leave untouched
+                                    (contexts is comma-separated;
+                                    an empty contexts field with
+                                    the field present means
+                                    explicitly no contexts)
+    delete                         trash the target song
+    restore                        re-enqueue the last sorted song
+    replay                         replay the target song
+Cancel (Esc / Ingorer / closing the window) prints nothing and
+exits 1. Errors print to stderr and exit 2.
+
+Machine values:
+    level   "" or 0..4                -> FANGE_LEVEL
+    vocal   "" or true/false          -> FANGE_VOCAL_BOOL
+    energy  "" or low/medium/high     -> FANGE_ENERGY
+    mood    "" or a mood word         -> FANGE_MOOD
+    language "" or a language code    -> FANGE_LANGUAGE
+    contexts "" or comma-joined words -> FANGE_CONTEXT
+                                    (multi-valued; absent field
+                                    in older dialogs = untouched)
+"""
+
+import argparse
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+# Manual mood labels for the Mood group: the five moods the
+# automatic classifiers measure, plus battle/goofy/imposing,
+# which exist only as manual labels. Keys are the mood words
+# themselves (multi-character), so the single-character
+# shortcut handler never fires for this group -- mouse and
+# arrow keys only, by design.
+MOOD_VALUES = ("happy", "sad", "aggressive", "relaxed", "party",
+               "battle", "goofy", "imposing")
+
+# Manual listening contexts (Contexte toggles, multi-valued
+# FANGE_CONTEXT). Stored lowercase; labels capitalized.
+# The vocabulary is open: unknown values already on a file
+# get their own toggle, and fange-tag can set others.
+CONTEXT_VALUES = ("travail", "public", "exercice", "détente",
+                  "appréciation", "eros", "lecture", "soirée")
+
+# Manual lyrics-language labels (Langue group), in rough
+# order of commonality in the collection. "null" = lyrics
+# in purposely made-up words; "dog" = sung by dogs (the
+# user counts it). Keys are the codes themselves
+# (multi-character), so no letter shortcuts fire here.
+LANGUAGE_VALUES = ("en", "fr", "jp", "ko", "it", "es", "pt",
+                   "de", "nl", "latin", "null", "dog")
+
+# (key, label) choices per group; "" is the "leave untouched" choice.
+GROUPS = [
+    ("Niveau", [("", "—"), ("0", "0"), ("1", "1"), ("2", "2"),
+                ("3", "3"), ("4", "4")]),
+    ("Voix", [("", "—"), ("o", "Oui"), ("n", "Non")]),
+    ("Énergie", [("", "—"), ("b", "Basse"), ("m", "Moyenne"),
+                 ("h", "Haute")]),
+    ("Mood", [("", "—")] + [(mood, mood.capitalize())
+                                for mood in MOOD_VALUES]),
+    ("Langue", [("", "—")] + [(code, code)
+                                for code in LANGUAGE_VALUES]),
+]
+
+VOCAL_BY_KEY = {"o": "true", "n": "false"}
+ENERGY_BY_KEY = {"b": "low", "m": "medium", "h": "high"}
+
+RESPONSE_DELETE = 1001
+RESPONSE_RESTORE = 1002
+RESPONSE_REPLAY = 1003
+
+
+def normalize_energy(value):
+    """Map a stored FANGE_ENERGY value to low/medium/high (or '')."""
+    if not value:
+        return ""
+    return {
+        "low": "low", "basse": "low",
+        "medium": "medium", "moyenne": "medium",
+        "high": "high", "haute": "high",
+    }.get(value.strip().lower(), "")
+
+
+def existing_keys(target):
+    """Radio keys for the target's current tags ('' when unset).
+
+    Reads tags directly via fange_tagio when the lib/ layout
+    resolves, and falls back to `fange-tag get` (sibling binary,
+    then PATH) when it does not -- e.g. a manually copied
+    ~/bin install without a neighbouring lib/.
+    """
+    keys = ("FANGE_LEVEL", "FANGE_VOCAL_BOOL", "FANGE_ENERGY",
+            "FANGE_MOOD", "FANGE_LANGUAGE", "FANGE_CONTEXT")
+    values = {}
+
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
+        from fange_tagio import Tags
+
+        tags = Tags(target)
+        for key in keys:
+            try:
+                if key == "FANGE_CONTEXT":
+                    values[key] = tags.get_all(key)
+                else:
+                    values[key] = tags.get(key) or ""
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+    if len(values) < len(keys):
+        candidates = []
+        sibling = Path(__file__).resolve().parent / "fange-tag"
+        if sibling.is_file() and sibling.stat().st_mode & 0o111:
+            candidates.append(str(sibling))
+        on_path = shutil.which("fange-tag")
+        if on_path and on_path not in candidates:
+            candidates.append(on_path)
+        for key in keys:
+            if key in values:
+                continue
+            for candidate in candidates:
+                try:
+                    result = subprocess.run(
+                        [candidate, "get", target, key],
+                        capture_output=True, text=True, timeout=5,
+                    )
+                except Exception:
+                    continue
+                if result.returncode == 0:
+                    values[key] = result.stdout.strip()
+                    break
+
+    level = values.get("FANGE_LEVEL", "")
+    vocal_bool = values.get("FANGE_VOCAL_BOOL", "")
+    energy = normalize_energy(values.get("FANGE_ENERGY", ""))
+
+    vocal_key = {"true": "o", "false": "n"}.get(vocal_bool, "")
+    energy_key = next(
+        (key for key, val in ENERGY_BY_KEY.items() if val == energy), ""
+    )
+    mood = values.get("FANGE_MOOD", "")
+    mood_key = mood if mood in MOOD_VALUES else ""
+    language_key = values.get("FANGE_LANGUAGE", "")
+    if language_key not in LANGUAGE_VALUES:
+        language_key = ""
+    raw_contexts = values.get("FANGE_CONTEXT", "")
+    if isinstance(raw_contexts, (list, tuple)):
+        contexts = tuple(raw_contexts)
+    elif raw_contexts:
+        contexts = tuple(
+            part for part in raw_contexts.split(",") if part)
+    else:
+        contexts = ()
+    return (level if level in {"0", "1", "2", "3", "4"} else "",
+            vocal_key, energy_key, mood_key, language_key, contexts)
+
+
+def save_output(level_key, vocal_key, energy_key, mood_key,
+                language_key="", contexts=()):
+    context_text = ",".join(
+        value for value in contexts
+        if value and "," not in value and "|" not in value)
+    return "save:{}|{}|{}|{}|{}|{}".format(
+        level_key,
+        VOCAL_BY_KEY.get(vocal_key, ""),
+        ENERGY_BY_KEY.get(energy_key, ""),
+        mood_key if mood_key in MOOD_VALUES else "",
+        context_text,
+        language_key if language_key in LANGUAGE_VALUES else "",
+    )
+
+
+def fortune_text():
+    fortune = shutil.which("fortune")
+    if not fortune:
+        return ""
+    try:
+        result = subprocess.run(
+            [fortune, "-s"], capture_output=True, text=True, timeout=2,
+        )
+    except Exception:
+        return ""
+    return result.stdout.strip() if result.returncode == 0 else ""
+
+
+def load_gtk():
+    """Load Gtk 4.0 if available, else 3.0. Returns (Gtk, Gdk, version)."""
+    import gi
+
+    last_error = None
+    for version in ("4.0", "3.0"):
+        try:
+            gi.require_version("Gtk", version)
+            gi.require_version("Gdk", version)
+            from gi.repository import Gdk, Gtk
+
+            return Gtk, Gdk, version
+        except Exception as error:  # not installed / namespace clash
+            last_error = error
+    raise RuntimeError(str(last_error))
+
+
+def build_content(Gtk, target, title, preselected):
+    """Build the shared window content (works on Gtk 3 and 4)."""
+    outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+    for setter in ("set_margin_start", "set_margin_end",
+                   "set_margin_top", "set_margin_bottom"):
+        getattr(outer, setter)(16)
+
+    def add(child):
+        if hasattr(outer, "append"):  # Gtk 4
+            outer.append(child)
+        else:  # Gtk 3
+            outer.pack_start(child, False, False, 0)
+
+    def set_wrap(label):
+        # Gtk 4 renamed set_line_wrap() to set_wrap().
+        if hasattr(label, "set_wrap"):
+            label.set_wrap(True)
+        elif hasattr(label, "set_line_wrap"):
+            label.set_line_wrap(True)
+
+    title_label = Gtk.Label(label=title, xalign=0)
+    set_wrap(title_label)
+    add(title_label)
+
+    path_label = Gtk.Label(label=target, xalign=0)
+    path_label.set_selectable(True)
+    set_wrap(path_label)
+    add(path_label)
+
+    fortune = fortune_text()
+    if fortune:
+        fortune_label = Gtk.Label(label=fortune, xalign=0)
+        set_wrap(fortune_label)
+        add(fortune_label)
+
+    grid = Gtk.Grid(column_spacing=16, row_spacing=12)
+    add(grid)
+
+    groups = []
+    for row, (label, choices) in enumerate(GROUPS):
+        grid.attach(Gtk.Label(label=label, xalign=0), 0, row, 1, 1)
+        buttons = {}
+        leader = None
+        for column, (key, text) in enumerate(choices, 1):
+            if hasattr(Gtk, "RadioButton"):
+                # Gtk 3 radio buttons.
+                button = Gtk.RadioButton.new_with_label_from_widget(
+                    leader, text)
+            else:
+                # Gtk 4 removed Gtk.RadioButton: a check button
+                # joined to a group (set_group) renders as a radio.
+                button = Gtk.CheckButton(label=text)
+                if leader is not None:
+                    button.set_group(leader)
+            if leader is None:
+                leader = button
+            grid.attach(button, column, row, 1, 1)
+            buttons[key] = button
+        chosen = preselected[row] if preselected[row] in buttons else ""
+        buttons[chosen].set_active(True)
+        groups.append(buttons)
+
+    # Contexte: independent toggles (multi-valued), not a
+    # radio group. Known contexts always shown; any other
+    # values already on the file get their own toggle too,
+    # so saving never silently drops them.
+    context_row = len(GROUPS)
+    grid.attach(Gtk.Label(label="Contexte", xalign=0),
+                0, context_row, 1, 1)
+    context_toggles = []
+    preselected_contexts = preselected[5] if len(preselected) > 5 \
+        else ()
+    extra_contexts = [value for value in preselected_contexts
+                      if value not in CONTEXT_VALUES]
+    for column, value in enumerate(
+            [*CONTEXT_VALUES, *extra_contexts], 1):
+        toggle = Gtk.CheckButton(label=value.capitalize())
+        toggle.set_active(value in preselected_contexts)
+        grid.attach(toggle, column, context_row, 1, 1)
+        context_toggles.append((value, toggle))
+
+    # Keyboard focus always starts on Niveau -- the foremost
+    # decision -- so the arrow keys adjust that group first,
+    # whatever values the other groups already hold.
+    focus_button = groups[0].get(preselected[0], groups[0][""])
+
+    hint = Gtk.Label(
+        label="Touches : 0–4 niveau · o/n voix · b/m/h énergie · "
+              "mood/langue/contexte : souris · "
+              "d supprimer · r réécouter · l restaurer dernier · "
+              "Entrée enregistrer · Échap ignorer — = ne pas toucher",
+        xalign=0,
+    )
+    set_wrap(hint)
+    add(hint)
+
+    return outer, groups, [0], focus_button, context_toggles
+
+
+def make_key_processor(Gdk, groups, last_group, finish):
+    """Returns process(keyval) -> bool (True = key handled).
+    finish(token) ends the dialog with token in
+    ok/cancel/delete/restore/replay."""
+
+    # Keysym constants (fallbacks are the standard X11 values).
+    key_return = getattr(Gdk, "KEY_Return", 0xFF0D)
+    key_kp_enter = getattr(Gdk, "KEY_KP_Enter", 0xFF8D)
+    key_escape = getattr(Gdk, "KEY_Escape", 0xFF1B)
+    key_minus = getattr(Gdk, "KEY_minus", 0x002D)
+    key_kp_subtract = getattr(Gdk, "KEY_KP_Subtract", 0xFFAD)
+
+    def process(keyval):
+        if keyval in (key_return, key_kp_enter):
+            finish("ok")
+            return True
+        if keyval == key_escape:
+            finish("cancel")
+            return True
+        if keyval in (key_minus, key_kp_subtract):
+            groups[last_group[0]][""].set_active(True)
+            return True
+
+        char = chr(Gdk.keyval_to_unicode(keyval)).lower()
+        if char == "d":
+            finish("delete")
+            return True
+        if char == "r":
+            finish("replay")
+            return True
+        if char == "l":
+            finish("restore")
+            return True
+
+        for index, buttons in enumerate(groups):
+            if char in buttons and char != "":
+                # Pressing the active shortcut again clears the group.
+                if buttons[char].get_active():
+                    buttons[""].set_active(True)
+                else:
+                    buttons[char].set_active(True)
+                last_group[0] = index
+                return True
+        return False
+
+    return process
+
+
+def make_keyboard(Gdk, groups, last_group, finish):
+    """Gtk 3 adapter: window key-press-event signal -> keyval."""
+    process = make_key_processor(Gdk, groups, last_group, finish)
+
+    def keyboard(window, event):
+        # Gtk 3 exposes the .keyval field; Gtk 4 uses get_keyval().
+        keyval = event.get_keyval() if hasattr(event, "get_keyval") \
+            else event.keyval
+        return process(keyval)
+
+    return keyboard
+
+
+def selected_contexts(context_toggles):
+    return tuple(value for value, toggle in context_toggles
+                 if toggle.get_active())
+
+
+def selected_keys(groups):
+    return [
+        next(key for key, button in group.items() if button.get_active())
+        for group in groups
+    ]
+
+
+def run_gtk3(Gtk, Gdk, target, title, preselected):
+    """Legacy Gtk.Dialog path. Returns a finish token."""
+    dialog = Gtk.Dialog(title=f"Fange — {Path(target).name}")
+    dialog.set_default_size(580, -1)
+    dialog.set_keep_above(True)
+    dialog.set_modal(True)
+
+    dialog.add_buttons(
+        "Supprimer", RESPONSE_DELETE,
+        "Restaurer dernier", RESPONSE_RESTORE,
+        "Réécouter", RESPONSE_REPLAY,
+        "Ignorer", Gtk.ResponseType.CANCEL,
+        "Enregistrer", Gtk.ResponseType.OK,
+    )
+    dialog.set_default_response(Gtk.ResponseType.OK)
+
+    outer, groups, last_group, focus_button, context_toggles = \
+        build_content(Gtk, target, title, preselected)
+    dialog.get_content_area().add(outer)
+
+    responses = {
+        "ok": Gtk.ResponseType.OK,
+        "cancel": Gtk.ResponseType.CANCEL,
+        "delete": RESPONSE_DELETE,
+        "restore": RESPONSE_RESTORE,
+        "replay": RESPONSE_REPLAY,
+    }
+    dialog.connect(
+        "key-press-event",
+        make_keyboard(Gdk, groups, last_group,
+                      lambda token: dialog.response(responses[token])),
+    )
+    dialog.show_all()
+    if focus_button is not None:
+        focus_button.grab_focus()
+    try:
+        response = dialog.run()
+    finally:
+        dialog.destroy()
+
+    return {
+        Gtk.ResponseType.OK: "ok",
+        RESPONSE_DELETE: "delete",
+        RESPONSE_RESTORE: "restore",
+        RESPONSE_REPLAY: "replay",
+    }.get(response, "cancel"), groups, context_toggles
+
+
+def run_gtk4(Gtk, Gdk, target, title, preselected):
+    """Gtk 4 path: Gtk.Window + HeaderBar (Gtk.Dialog was removed)."""
+    from gi.repository import GLib
+
+    window = Gtk.Window(title=f"Fange — {Path(target).name}")
+    window.set_default_size(580, -1)
+    try:
+        window.set_keep_above(True)
+    except Exception:
+        pass
+
+    outer, groups, last_group, focus_button, context_toggles = \
+        build_content(Gtk, target, title, preselected)
+
+    result = [None]
+    loop = GLib.MainLoop()
+
+    def finish(token):
+        if result[0] is None:
+            result[0] = token
+        loop.quit()
+
+    header = Gtk.HeaderBar()
+    window.set_titlebar(header)
+
+    def header_button(label, token, pack_end=False, suggested=False):
+        button = Gtk.Button(label=label)
+        if suggested:
+            button.add_css_class("suggested-action")
+        button.connect("clicked", lambda *_a: finish(token))
+        if pack_end:
+            header.pack_end(button)
+        else:
+            header.pack_start(button)
+        return button
+
+    header_button("Supprimer", "delete")
+    header_button("Restaurer dernier", "restore")
+    header_button("Réécouter", "replay")
+    header_button("Ignorer", "cancel", pack_end=True)
+    save_button = header_button("Enregistrer", "ok",
+                                pack_end=True, suggested=True)
+    try:
+        window.set_default_widget(save_button)
+    except Exception:
+        pass
+
+    window.set_child(outer)
+
+    # Gtk 4 removed the key-press-event signal from widgets; key
+    # handling lives on Gtk.EventControllerKey ("key-pressed"
+    # signal: controller, keyval, keycode, state -> bool handled).
+    # Capture phase so Enter/Esc/shortcuts win over whatever
+    # widget currently has focus.
+    key_controller = Gtk.EventControllerKey()
+    key_controller.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+    process_key = make_key_processor(Gdk, groups, last_group, finish)
+    key_controller.connect(
+        "key-pressed",
+        lambda _controller, keyval, _keycode, _state: process_key(keyval),
+    )
+    window.add_controller(key_controller)
+
+    def on_close(_window):
+        if result[0] is None:
+            result[0] = "cancel"
+        loop.quit()
+        return False
+
+    window.connect("close-request", on_close)
+    window.present()
+    if focus_button is not None:
+        focus_button.grab_focus()
+    loop.run()
+    return result[0] or "cancel", groups, context_toggles
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        prog="fange-dialog",
+        description="GTK rating dialog for a Fange target song.",
+        allow_abbrev=False,
+    )
+    parser.add_argument("--target", required=True, help="Target audio file")
+    parser.add_argument("--title", default=None,
+                        help="Display title (default: target basename)")
+    args = parser.parse_args()
+
+    try:
+        Gtk, Gdk, version = load_gtk()
+    except Exception as error:
+        print(f"fange-dialog: GTK bindings unavailable: {error}",
+              file=sys.stderr)
+        print("  Debian/Ubuntu: sudo apt install python3-gi gir1.2-gtk-3.0",
+              file=sys.stderr)
+        print("  Arch: sudo pacman -S python-gobject gtk4",
+              file=sys.stderr)
+        return 2
+
+    target = args.target
+    title = args.title or Path(target).name
+    preselected = existing_keys(target)
+
+    if version == "4.0":
+        token, groups, context_toggles = run_gtk4(
+            Gtk, Gdk, target, title, preselected)
+    else:
+        token, groups, context_toggles = run_gtk3(
+            Gtk, Gdk, target, title, preselected)
+
+    if token == "ok":
+        print(save_output(*selected_keys(groups),
+                          selected_contexts(context_toggles)),
+              flush=True)
+        return 0
+    if token in ("delete", "restore", "replay"):
+        print(token, flush=True)
+        return 0
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

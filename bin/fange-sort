@@ -1,0 +1,1417 @@
+#!/usr/bin/env python3
+"""Player-independent Fange front-end (Quod Libet + Audacious).
+
+One script, two players (Quod Libet via its CLI, Audacious via
+audtool). All the sorting logic -- rating, extra tags,
+leisure-time credit, deletion, restore-last, the GTK dialog --
+is shared; only the small player backend differs (current file,
+elapsed time, playlist removal, replay, seek).
+
+Player selection, in order:
+  1. --from-quodlibet / --from-audacious / --player=NAME given
+     as leading arguments. Song-end hooks ALWAYS pass this, so
+     no detection (and no guessing) happens then:
+       Quod Libet plugin:  fange-sort --from-quodlibet --dialog --target FILE
+       Audacious Song Change ("starts a new song", the field
+       the legacy script used):
+                           fange-sort --from-audacious --dialog --song-ended
+       Audacious has already advanced to the next song at that
+       point, so --song-ended first runs --playlist-reverse:
+       the ended song becomes current again and loops while the
+       dialog is open (the legacy trick). Repeat-one must be OFF
+       in Audacious: with it, Audacious considers the song as
+       never ending and no new-song event fires at all.
+       (The "toward the end of a song" field also works, passing
+       the ending file explicitly: --dialog --target "%f";
+       no reverse happens then, the target is already known.)
+  2. $FANGE_PLAYER (config file or environment).
+  3. Auto-detection for hotkeys: probe Quod Libet (--status) and
+     Audacious (audtool --current-song-filename). If both are
+     running, whichever is actually playing wins; if both are
+     paused, the script refuses and asks for FANGE_PLAYER.
+
+Two ways of sorting (the original Audacious workflow, unchanged):
+
+1) Dialog / song-end mode -- launched when a song ends (by a
+   player hook, or by hand):
+       fange-sort [--dialog] [--target FILE]
+   The target song is pinned when the dialog opens and shown in
+   the dialog. No minimum-played guard applies: by construction
+   the whole song has been heard. Only one dialog runs at a time.
+   (The player may loop back to the same song or auto-advance
+   meanwhile; that does not matter -- actions always apply to
+   the pinned target and removal targets that exact file.)
+
+2) Hotkey mode -- keyboard shortcuts, usable at any moment:
+       fange-sort -0 .. -4     rate current song, then advance
+       fange-sort -D           trash current song, then advance
+   These DO apply the minimum-played guard: pressing a shortcut
+   just after the song changed (heard < FANGE_MIN_PLAY_SECONDS)
+   is ignored, so the next song is never rated by accident.
+   ANY invocation first dismisses a previously open sorting
+   dialog: a newer invocation (shortcut, hook, or new dialog)
+   always supersedes the open window.
+
+Invariant: a sorted song is removed from the evaluation queue /
+playlist, so it cannot be heard again in this sorting session,
+even on shuffle. Level playlists are regenerated from the
+embedded FANGE_LEVEL tags (fange-rebuild), not maintained here.
+Playback is only advanced if the sorted song is still the
+current one; a song that started meanwhile is never skipped.
+
+Every sorted/deleted song credits sorting time via
+'timer add-seconds' (30 seconds by default), which
+maintains the leisure timer.
+"""
+
+import fcntl
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.parse
+import uuid
+
+from datetime import date
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
+
+from fange_config import get_config, load_config
+from fange_tagio import Tags, update
+
+
+class DieError(Exception):
+    """Fatal user-facing error (bash die: message + exit 2)."""
+
+
+class RateError(Exception):
+    """Rating failure reported like the old fange-rate die()."""
+
+
+def die(message):
+    raise DieError(message)
+
+
+# ------------------------------------------------------------
+# Configuration (config file, environment overrides it)
+# ------------------------------------------------------------
+
+def _config_path():
+    explicit = os.environ.get("FANGE_CONFIG")
+    if explicit:
+        return Path(explicit).expanduser()
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    base = Path(xdg).expanduser() if xdg else Path.home() / ".config"
+    return base / "fange" / "config"
+
+
+try:
+    _file_config = load_config()
+except OSError:
+    print(f"fange-sort: Cannot load config: {_config_path()}",
+          file=sys.stderr)
+    sys.exit(2)
+
+
+def config_value(key, default=""):
+    value = get_config(key)
+    return default if value is None or value == "" else value
+
+
+script_dir = Path(__file__).resolve().parent
+ql_bin = config_value("FANGE_QUODLIBET_BIN", "quodlibet")
+aud_bin = config_value("FANGE_AUDTOOL_BIN", "audtool")
+dialog_bin_setting = get_config("FANGE_DIALOG_BIN") or ""
+dialog_bin = dialog_bin_setting or str(script_dir / "fange-dialog")
+playlist_dir = config_value("FANGE_PLAYLIST_DIR") \
+    or config_value("RFo")  # legacy fallback
+_xdg_state = os.environ.get("XDG_STATE_HOME") \
+    or str(Path.home() / ".local" / "state")
+state_dir = config_value("FANGE_STATE_DIR", f"{_xdg_state}/fange")
+# The .log/.lock file names keep their historical "quodlibet" names
+# so existing state (logs, leisure interlock) continues seamlessly.
+log_file = config_value("FANGE_LOG_FILE", f"{state_dir}/quodlibet.log")
+# The credit is defined in the Fange config
+# (FANGE_SORTED_CREDIT_SECONDS); unset means the default of
+# 30 seconds per sorted/deleted song, empty disables it.
+if "FANGE_SORTED_CREDIT_SECONDS" in os.environ:
+    sorted_credit_seconds = os.environ["FANGE_SORTED_CREDIT_SECONDS"]
+else:
+    sorted_credit_seconds = _file_config.get(
+        "FANGE_SORTED_CREDIT_SECONDS", "30")
+last_log = config_value("FANGE_LAST_LOG", f"{state_dir}/Last.log")
+current_file = config_value(
+    "FANGE_CURRENT_FILE", f"{state_dir}/Currentlyplaying.txt")
+dialog_lock_file = config_value(
+    "FANGE_DIALOG_LOCK_FILE", f"{state_dir}/quodlibet-dialog.lock")
+min_play_seconds = config_value("FANGE_MIN_PLAY_SECONDS", "5")
+notif_duration = config_value("FANGE_NOTIFICATION_MS", "9000")
+
+# Player backend: quodlibet | audacious (set by CLI, config/env,
+# or auto-detection in detect_player).
+player = config_value("FANGE_PLAYER", "")
+
+_dialog_lock_fd = None
+
+QL_NOT_FOUND = f"Quod Libet command not found: {ql_bin} (set FANGE_QUODLIBET_BIN)"
+AUD_NOT_FOUND = f"audtool not found: {aud_bin} (set FANGE_AUDTOOL_BIN)"
+
+
+USAGE = """Usage: fange-sort [OPTION]
+       fange-sort --dialog [--target FILE] [--song-ended]
+
+Player-independent front-end for Fange ratings (Quod Libet and
+Audacious share one shortcut set).
+
+Player selection (leading arguments, before the action):
+  --from-quodlibet         Force the Quod Libet backend (song-end
+                           plugin hooks pass this explicitly)
+  --from-audacious         Force the Audacious backend (Song Change
+                           plugin hooks pass this explicitly)
+  --player=NAME            Same, NAME = quodlibet | audacious
+Without these, $FANGE_PLAYER is used, then auto-detection probes
+which player is running/playing.
+
+Dialog mode (song-end hook / manual, NO minimum-played guard,
+target pinned at launch and shown, only one dialog at a time):
+  (no argument)            GTK dialog (fange-dialog): Niveau 0-4, Voix,
+                           Énergie, Supprimer, Restaurer dernier, Réécouter
+  --dialog [--target FILE] Same dialog, optionally pinning FILE as the
+      [--song-ended]         target (the song that just ended; player
+                           hooks pass it, Audacious may pass "%f").
+                           --song-ended marks a song-end hook call:
+                           in Audacious without --target the script
+                           first goes back one song (--playlist-reverse,
+                           legacy behaviour) so the ended song loops
+                           while the dialog is open, then pins it.
+                           Repeat-one must be OFF in Audacious.
+
+Hotkey mode (minimum-played guard applies):
+  -0, -1, -2, -3, -4       Rate current song, remove it, advance
+  -D, --delete             Trash current song file, then advance
+      --restore-last       Put the last sorted song back in the queue
+                           and play it, so it can be re-heard/re-sorted
+      --replay             Restart current song
+  -h, --help               Show this help
+
+Sorting is meant to be played from the player's queue/playlist:
+sorted songs are removed, so they cannot come up again in the
+session.
+
+Configuration (config file or environment):
+  FANGE_PLAYER             quodlibet | audacious (default: auto-detect)
+  FANGE_PLAYLIST_DIR       M3U playlist directory (maintained on rating)
+  FANGE_STATE_DIR          Log/last state (default: ~/.local/state/fange)
+  FANGE_LOG_FILE           Action log (default: $FANGE_STATE_DIR/quodlibet.log)
+  FANGE_SORTED_CREDIT_SECONDS
+                           Seconds credited per sorted song via
+                           'timer add-seconds' (default: 30;
+                           set empty to disable time credit)
+  FANGE_LAST_LOG           Last sorted file (default: $FANGE_STATE_DIR/Last.log)
+  FANGE_CURRENT_FILE       Current song file (default: $FANGE_STATE_DIR/Currentlyplaying.txt)
+  FANGE_DIALOG_LOCK_FILE   Single-instance dialog lock (default: $FANGE_STATE_DIR/quodlibet-dialog.lock)
+  FANGE_MIN_PLAY_SECONDS   Hotkeys only: seconds that must have played
+                           before acting (default: 5)
+  FANGE_QUODLIBET_BIN      Quod Libet executable (default: quodlibet)
+  FANGE_AUDTOOL_BIN        audtool executable (default: audtool)
+  FANGE_NOTIFICATION_MS    notify-send timeout (default: 9000)
+  FANGE_DIALOG_BIN         GTK dialog executable (default: sibling fange-dialog)"""
+
+
+# ------------------------------------------------------------
+# Paths / URIs
+# ------------------------------------------------------------
+
+def normalize_path(p):
+    # Accept a plain path or a file:// URI (Audacious may hand us
+    # either: audtool output and Song Change %f use file:// URIs with
+    # %-encoding). Plain paths are returned untouched, so a
+    # literal "%20" in a real file name is never mangled.
+    if p.startswith("file://"):
+        p = p[len("file://"):]
+        if p.startswith("localhost/"):
+            p = p[len("localhost"):]
+        elif p.startswith("/"):
+            pass
+        elif "/" in p:
+            p = "/" + p.split("/", 1)[1]
+        if re.search(r"%[0-9A-Fa-f]{2}", p):
+            p = urllib.parse.unquote(p)
+    return p
+
+
+def display_path(p):
+    # Short path for notifications: relative to the library root
+    # when the file lives under it, absolute path as fallback.
+    # Roots, in order: $FANGE_MUSIC_DIR, ~/Musique, ~/Music.
+    roots = [config_value("FANGE_MUSIC_DIR", ""), "~/Musique", "~/Music"]
+    for root in roots:
+        if not root:
+            continue
+        root = str(Path(root).expanduser()).rstrip("/")
+        if p.startswith(root + "/"):
+            return p[len(root) + 1:]
+    return p
+
+
+# ------------------------------------------------------------
+# Player command helpers
+#
+# Bash semantics being preserved: probes run in command
+# substitutions die in the subshell (result empty, script
+# continues); direct calls with || die / strict set -e fail
+# the script. player_out = captured probe (missing binary ->
+# ""); player_run = direct call (missing binary -> DieError,
+# rc handled per mode); ignore_run = direct "$bin" || true.
+# ------------------------------------------------------------
+
+def player_out(binary, *args):
+    if shutil.which(binary) is None:
+        return ""
+    proc = subprocess.run(
+        [binary, *args], stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL, text=True,
+    )
+    return proc.stdout.rstrip("\n")
+
+
+def player_run(binary, not_found_message, *args, on_error="ignore",
+               die_message=None):
+    if shutil.which(binary) is None:
+        die(not_found_message)
+    proc = subprocess.run(
+        [binary, *args], stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    if proc.returncode != 0:
+        if on_error == "die":
+            die(die_message)
+        if on_error == "strict":
+            sys.exit(proc.returncode)
+    return proc.returncode
+
+
+def ignore_run(binary, *args):
+    if shutil.which(binary) is None:
+        return 127
+    return subprocess.run(
+        [binary, *args], stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    ).returncode
+
+
+def swallow(function):
+    try:
+        function()
+    except DieError:
+        pass
+
+
+# ------------------------------------------------------------
+# Player backends: current song queries
+# ------------------------------------------------------------
+
+def current_filename():
+    if player == "quodlibet":
+        result = player_out(ql_bin, "--print-playing", "<~filename>")
+        if result:
+            return result
+        # Fallback: ~/.quodlibet/current is a key=value file.
+        ql_current = config_value(
+            "FANGE_QL_CURRENT_FILE",
+            str(Path.home() / ".quodlibet" / "current"),
+        )
+        try:
+            text = Path(ql_current).read_text(
+                encoding="utf-8", errors="surrogateescape")
+        except OSError:
+            return None
+        for line in text.splitlines():
+            key, separator, value = line.partition("=")
+            if separator and key == "~filename":
+                return value
+        return None
+    if player == "audacious":
+        result = player_out(aud_bin, "--current-song-filename")
+        return normalize_path(result) if result else None
+    die("No player selected (internal error)")
+
+
+def current_title():
+    if player == "quodlibet":
+        result = player_out(ql_bin, "--print-playing", "<artist~title>")
+    elif player == "audacious":
+        result = player_out(aud_bin, "--current-song")
+    else:
+        result = ""
+    if result:
+        return result
+    return current_filename() or ""
+
+
+def elapsed_seconds():
+    if player == "quodlibet":
+        raw = re.sub(r"\s+", "", player_out(
+            ql_bin, "--print-playing", "<~#elapsed>"))
+        if re.fullmatch(r"[0-9]+", raw):
+            return int(raw)
+        raw = re.sub(r"\s+", "", player_out(
+            ql_bin, "--print-playing", "<~elapsed>"))
+        if re.fullmatch(r"[0-9]+", raw):
+            return int(raw)
+        if re.fullmatch(r"[0-9]+(:[0-9]+)+", raw):
+            total = 0
+            for part in raw.split(":"):
+                total = total * 60 + int(part)
+            return total
+    elif player == "audacious":
+        # Playback time counter, in seconds (legacy guard source).
+        raw = re.sub(r"\s+", "", player_out(
+            aud_bin, "--current-song-output-length-seconds"))
+        if re.fullmatch(r"[0-9]+", raw):
+            return int(raw)
+    return 0
+
+
+def require_playing_long_enough():
+    # Hotkey mode ONLY. Dialog mode hears the whole song by
+    # construction, so prompt_dialog never calls this.
+    if not re.fullmatch(r"[0-9]+", min_play_seconds):
+        die(f"Invalid FANGE_MIN_PLAY_SECONDS: {min_play_seconds}")
+    if int(min_play_seconds) == 0:
+        return True
+    elapsed = elapsed_seconds()
+    if elapsed <= int(min_play_seconds):
+        notify_user("Ignored", f"{elapsed}s")
+        return False
+    return True
+
+
+def require_guard(apply_guard):
+    # require_guard(1|0) -- 1 means hotkey mode, apply the guard.
+    return not apply_guard or require_playing_long_enough()
+
+
+def play_now():
+    if player == "quodlibet":
+        player_run(ql_bin, QL_NOT_FOUND, "--play", on_error="strict")
+    elif player == "audacious":
+        player_run(aud_bin, AUD_NOT_FOUND, "--playback-play",
+                   on_error="strict")
+
+
+# ------------------------------------------------------------
+# Notifications, logging + sorting-time credit
+# ------------------------------------------------------------
+
+def notify_user(title, body="", urgency=None):
+    args = ["-t", notif_duration]
+    if urgency:
+        args += ["-u", urgency]
+    args.append(title)
+    if body:
+        args.append(body)
+    if shutil.which("notify-send") is not None:
+        subprocess.run(["notify-send", *args],
+                       stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL)
+    else:
+        print(f"{title}: {body}", file=sys.stderr)
+
+
+def log_action(message):
+    Path(log_file).parent.mkdir(parents=True, exist_ok=True)
+    with open(log_file, "a", encoding="utf-8") as stream:
+        stream.write(message + "\n")
+
+
+def credit_sorted_time():
+    # Sorting is not leisure time, but it earns leisure time. The
+    # timer tool owns all timer state; fange-sort only reports the
+    # credit. Best effort: a missing/failing timer must never
+    # break sorting itself (the song is already rated by now).
+    if not sorted_credit_seconds:
+        return
+    if shutil.which("timer") is None:
+        return
+    subprocess.run(["timer", "add-seconds", sorted_credit_seconds])
+
+
+# ------------------------------------------------------------
+# Queue/playlist removal / advancing (was: removeFromList)
+# ------------------------------------------------------------
+
+def playback_unchanged(expected):
+    return current_filename() == expected
+
+
+def write_current():
+    # Was: current()
+    title = current_title()
+    if not title:
+        die(f"No song is currently playing in {player}")
+    Path(current_file).parent.mkdir(parents=True, exist_ok=True)
+    Path(current_file).write_text(title + "\n", encoding="utf-8")
+
+
+# --- Quod Libet: removal is by filename (unqueue), advancing
+# --- only if the sorted song is still the current one.
+
+def ql_unqueue_song(fpath):
+    ignore_run(ql_bin, f"--unqueue={fpath}")
+
+
+def ql_advance_if_current(fpath):
+    # Only skip ahead if the sorted song is still playing. If the
+    # player already advanced (song-end hook) or looped back, the
+    # song now playing must not be skipped.
+    if playback_unchanged(fpath):
+        player_run(ql_bin, QL_NOT_FOUND, "--next", on_error="die",
+                   die_message="Failed to advance Quod Libet playback")
+        ignore_run(ql_bin, "--play")
+    swallow(write_current)
+
+
+def ql_remove_from_evaluation(fpath):
+    ql_unqueue_song(fpath)
+    ql_advance_if_current(fpath)
+
+
+# --- Audacious: removal is by playlist position. The position is
+# --- always verified against the filename just before deleting,
+# --- so a song that started meanwhile is never deleted by mistake.
+
+def aud_position_is(position, target):
+    # Does the playlist entry at POSITION point at TARGET?
+    got = player_out(aud_bin, "--playlist-song-filename", str(position))
+    return bool(got) and normalize_path(got) == target
+
+
+def aud_find_in_playlist(target):
+    # Returns the playlist position of TARGET in the playing
+    # playlist, or None if it is not there. No temporary playlist
+    # dump: ask audtool directly with --playlist-song-filename,
+    # searching outward from the current position (previous song
+    # first -- the usual case after auto-advance -- then
+    # following songs). Every candidate position is verified by
+    # that same call before being returned, and the returned
+    # number is used unchanged for --playlist-delete/--playlist-jump.
+    # Normal paths (target still current) never get here -- see
+    # aud_remove_from_evaluation.
+    length_raw = player_out(aud_bin, "--playlist-length")
+    if not re.fullmatch(r"[0-9]+", length_raw) or int(length_raw) == 0:
+        return None
+    length = int(length_raw)
+    cur_raw = player_out(aud_bin, "--playlist-position")
+    cur = int(cur_raw) if re.fullmatch(r"[0-9]+", cur_raw) else 0
+
+    offset = 0
+    while offset < length:
+        candidate = cur - offset
+        if candidate >= 0 and aud_position_is(candidate, target):
+            return candidate
+        if offset > 0:
+            candidate = cur + offset
+            if candidate < length and aud_position_is(candidate, target):
+                return candidate
+        offset += 1
+    return None
+
+
+def aud_remove_from_evaluation(target):
+    # TARGET is a pinned file. If it is still playing, delete its
+    # (verified) position and keep playback going (legacy
+    # removeFromList: playlist-delete + playback-play). If
+    # playback has already moved on, delete the entry by found
+    # position without touching what is playing now.
+    if playback_unchanged(target):
+        pos_raw = player_out(aud_bin, "--playlist-position")
+        if re.fullmatch(r"[0-9]+", pos_raw) \
+                and aud_position_is(int(pos_raw), target):
+            player_run(aud_bin, AUD_NOT_FOUND,
+                       "--playlist-delete", pos_raw,
+                       on_error="die",
+                       die_message="Failed to remove song from Audacious playlist")
+            player_run(aud_bin, AUD_NOT_FOUND, "--playback-play")
+            swallow(write_current)
+            return
+        # Position could not be verified: fall through to search.
+    pos = aud_find_in_playlist(target)
+    if pos is None:
+        return
+    player_run(aud_bin, AUD_NOT_FOUND, "--playlist-delete", str(pos),
+               on_error="die",
+               die_message="Failed to remove song from Audacious playlist")
+    swallow(write_current)
+
+
+def remove_from_evaluation(fpath):
+    if player == "quodlibet":
+        ql_remove_from_evaluation(fpath)
+    elif player == "audacious":
+        aud_remove_from_evaluation(fpath)
+    else:
+        die("No player selected (internal error)")
+
+
+# ------------------------------------------------------------
+# Rating: level + date in one protected write, standard
+# playlist upkeep _under the shared playlist lock_
+# (folded in from the former fange-rate script).
+# ------------------------------------------------------------
+
+def rate_song(expected, level):
+    path = Path(expected)
+    if path.is_symlink() or not path.is_file():
+        raise RateError(
+            f"Expected a regular, non-symbolic file: {expected}")
+    song = str(path.resolve())
+    if "\n" in song or "\r" in song:
+        raise RateError("Filepath cannot be represented safely in M3U")
+    if not playlist_dir:
+        raise RateError(
+            "Playlist directory not specified. "
+            "Pass PLAYLIST_DIRECTORY or set FANGE_PLAYLIST_DIR.")
+    out = Path(playlist_dir)
+    if not out.is_dir():
+        raise RateError(f"Invalid playlist directory: {playlist_dir}")
+
+    lock_path = out / ".fange-playlists.lock"
+    try:
+        lock_fd = os.open(lock_path, os.O_WRONLY | os.O_APPEND | os.O_CREAT,
+                          0o644)
+    except OSError as error:
+        raise RateError(f"Cannot open playlist lock: {error}")
+    try:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise RateError("Another playlist operation is running")
+
+        work = Path(tempfile.mkdtemp(prefix=".fange-sort.", dir=out))
+        try:
+            pending = []
+
+            def playlist_lines(source):
+                raw = source.read_bytes().decode(
+                    "utf-8", "surrogateescape")
+                records = raw.split("\n")
+                if records and records[-1] == "":
+                    records.pop()
+                cleaned = []
+                for number, record in enumerate(records):
+                    if number == 0 and record.startswith("\ufeff"):
+                        record = record[1:]
+                    if record.endswith("\r"):
+                        record = record[:-1]
+                    cleaned.append(record)
+                return cleaned
+
+            def stage_playlist(name, wanted):
+                source = out / name
+                destination = work / name
+                if source.is_symlink() or not source.is_file() \
+                        or not os.access(source, os.R_OK):
+                    raise RateError(
+                        f"Missing or inaccessible playlist: {source}")
+                lines = playlist_lines(source)
+                matches = lines.count(song)
+                # Avoid rewriting playlists already in the correct state.
+                if matches == wanted:
+                    return
+                with open(destination, "w", encoding="utf-8",
+                          errors="surrogateescape", newline="\n") as stream:
+                    for line in lines:
+                        if line != song:
+                            stream.write(line + "\n")
+                    if wanted:
+                        stream.write(song + "\n")
+                os.chmod(destination,
+                         source.stat().st_mode & 0o7777)
+                pending.append(name)
+
+            for number in range(5):
+                stage_playlist(f"Level_{number}.m3u",
+                               1 if number <= level else 0)
+            # Any explicit evaluation removes the song from the inbox.
+            # This includes Level 0.
+            stage_playlist("Unsorted.m3u", 0)
+
+            # Embed identity and evaluation in one protected write.
+            today = date.today().isoformat()
+
+            def request(get):
+                existing = get("FANGE_ID")
+                return {
+                    "FANGE_ID": existing if existing is not None
+                    else str(uuid.uuid4()),
+                    "FANGE_LEVEL": str(level),
+                    "FANGE_EVALUATED_DATE": today,
+                }
+
+            try:
+                update(song, request)
+            except Exception as error:
+                print(f"fange-tag: {song}: {error}", file=sys.stderr)
+                raise RateError("Could not embed evaluation metadata")
+
+            # Publish only playlists that actually require modification.
+            for name in pending:
+                try:
+                    os.replace(work / name, out / name)
+                except OSError:
+                    raise RateError(
+                        f"Metadata saved, but updating {name} failed. Retry.")
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+    finally:
+        os.close(lock_fd)
+
+
+# ------------------------------------------------------------
+# Actions. Each takes an explicit TARGET file (pinned by the
+# caller) and a GUARD flag (1 = hotkey mode, 0 = dialog mode).
+# ------------------------------------------------------------
+
+DIALOG_MOODS = ("happy", "sad", "aggressive", "relaxed", "party",
+                "battle", "goofy", "imposing")
+
+DIALOG_LANGUAGES = ("en", "fr", "jp", "ko", "it", "es", "pt",
+                    "de", "nl", "latin", "null", "dog")
+
+
+def apply_extra_tags(expected, vocal, energy, mood="",
+                     contexts=None, language=""):
+    # Dialog Voix/Energie/Mood/Langue/Contexte groups: vocal
+    # "true"/"false" -> FANGE_VOCAL_BOOL (the definitive
+    # field), energy low/medium/high -> FANGE_ENERGY, mood
+    # word -> FANGE_MOOD (manual label only; no mood label is
+    # ever derived from the automatic scores).
+    # contexts is None (untouched: older dialogs) or the
+    # exact desired FANGE_CONTEXT set -- the one multi-valued
+    # field; () removes it. Empty single-value fields above
+    # mean untouched.
+    pairs = {}
+    if vocal:
+        pairs["FANGE_VOCAL_BOOL"] = vocal
+    if energy:
+        pairs["FANGE_ENERGY"] = energy
+    if mood:
+        pairs["FANGE_MOOD"] = mood
+    if language:
+        pairs["FANGE_LANGUAGE"] = language
+    if contexts is not None:
+        contexts = tuple(dict.fromkeys(contexts))
+        try:
+            current = Tags(expected).get_all("FANGE_CONTEXT")
+        except Exception:
+            current = None
+        if current is None or set(current) != set(contexts):
+            pairs["FANGE_CONTEXT"] = list(contexts) if contexts \
+                else None
+    if not pairs:
+        return True
+    try:
+        update(expected, lambda get: dict(pairs))
+    except Exception as error:
+        result = f"fange-tag: {expected}: {error}"
+        print(result, file=sys.stderr)
+        notify_user("Error", result, "critical")
+        return False
+    return True
+
+
+def set_level(level, expected, apply_guard, extra_desc=""):
+    # lvl TARGET GUARD [EXTRA_DESC]
+    # EXTRA_DESC optionally names other metadata just updated by
+    # the caller (dialog Voix/Energie), shown in the notification.
+    if not re.fullmatch(r"[0-4]", level):
+        die("Rating must be an integer from 0 to 4")
+    if not expected:
+        die("No target song to rate")
+    if not require_guard(apply_guard):
+        return 1
+
+    try:
+        rate_song(expected, int(level))
+    except RateError as error:
+        result = f"fange-sort: {error}"
+        print(result, file=sys.stderr)
+        notify_user("Error", result, "critical")
+        return 1
+
+    message = f"Sorted as lvl {level} : {expected}"
+
+    try:
+        Path(last_log).parent.mkdir(parents=True, exist_ok=True)
+        Path(last_log).write_text(expected + "\n", encoding="utf-8")
+        log_action(message)
+    except OSError:
+        notify_user("Error", display_path(expected), "critical")
+        return 1
+
+    credit_sorted_time()
+
+    # The rating is attached to the pinned target regardless of
+    # what is playing now. Removal targets that exact file;
+    # advancing only happens if the target is still current.
+    # Notification: level, other updated metadata, short path.
+    body = display_path(expected)
+    if extra_desc:
+        body += f" · {extra_desc}"
+    notify_user(f"Lvl {level}", body)
+    remove_from_evaluation(expected)
+    return 0
+
+
+def delete_current(expected, apply_guard):
+    if not require_guard(apply_guard):
+        return 1
+    if shutil.which("gio") is None:
+        die("gio not found (needed to trash the song)")
+
+    # Trash before advancing: if trashing fails, playback stays put.
+    if subprocess.run(["gio", "trash", "--", expected]).returncode != 0:
+        die(f"Failed to trash: {expected}")
+    log_action(f"DELETED : {expected}")
+    notify_user("Deleted", display_path(expected))
+    credit_sorted_time()
+    remove_from_evaluation(expected)
+    return 0
+
+
+def read_last_song():
+    if not Path(last_log).is_file():
+        die(f"No last sorted song recorded: {last_log}")
+    with open(last_log, encoding="utf-8", errors="surrogateescape") as s:
+        last = s.readline().rstrip("\n")
+    if last.endswith("\r"):
+        last = last[:-1]
+    if not last or not Path(last).is_file():
+        die(f"Last sorted song no longer exists: {last}")
+    return last
+
+
+def restore_last():
+    # "RESTORE LAST": put the last sorted song back into the
+    # evaluation queue and play it, so it can be re-heard and
+    # re-sorted.
+    last = read_last_song()
+    if player == "quodlibet":
+        # Deliberately NOT --play-file, which would replace
+        # the current playlist with a one-song playlist
+        # instead of restoring membership.
+        player_run(ql_bin, QL_NOT_FOUND, f"--enqueue={last}",
+                   on_error="strict")
+        player_run(ql_bin, QL_NOT_FOUND, "--next", on_error="strict")
+        player_run(ql_bin, QL_NOT_FOUND, "--play", on_error="strict")
+    elif player == "audacious":
+        pos = aud_find_in_playlist(last)
+        if pos is None:
+            player_run(aud_bin, AUD_NOT_FOUND, "--playlist-addurl", last,
+                       on_error="die",
+                       die_message="Failed to add restored song to Audacious playlist")
+            length_raw = player_out(aud_bin, "--playlist-length")
+            if not re.fullmatch(r"[0-9]+", length_raw) \
+                    or int(length_raw) == 0:
+                die("Cannot determine Audacious playlist length")
+            length = int(length_raw)
+            pos = length - 1
+            if not aud_position_is(pos, last):
+                pos = length
+        player_run(aud_bin, AUD_NOT_FOUND, "--playlist-jump", str(pos),
+                   on_error="die",
+                   die_message="Failed to jump to restored song in Audacious")
+        player_run(aud_bin, AUD_NOT_FOUND, "--playback-seek", "0")
+    play_now()
+    swallow(write_current)
+
+
+def replay_current():
+    # Hotkey --replay: restart whatever is currently playing.
+    if player == "quodlibet":
+        player_run(ql_bin, QL_NOT_FOUND, "--seek=0:00", on_error="strict")
+    elif player == "audacious":
+        player_run(aud_bin, AUD_NOT_FOUND, "--playback-seek", "0",
+                   on_error="strict")
+    play_now()
+
+
+def replay_song(expected):
+    # Dialog "Réécouter": replay the PINNED target song, which is
+    # not necessarily the song playing now. At song end the player
+    # usually auto-advances (it does not loop back), so seeking the
+    # current song to 0 would replay the NEXT song instead.
+    if player == "quodlibet":
+        if playback_unchanged(expected):
+            player_run(ql_bin, QL_NOT_FOUND, "--seek=0:00",
+                       on_error="strict")
+            player_run(ql_bin, QL_NOT_FOUND, "--play", on_error="strict")
+        else:
+            queue_dump = player_out(ql_bin, "--print-queue")
+            if not queue_dump:
+                # Queue is empty: enqueueing + next replays the
+                # target without disturbing the current playlist.
+                player_run(ql_bin, QL_NOT_FOUND, f"--enqueue={expected}",
+                           on_error="strict")
+                player_run(ql_bin, QL_NOT_FOUND, "--next",
+                           on_error="strict")
+            else:
+                # Queue has more songs queued: --play-file jumps
+                # straight to the target. Note: if the target is
+                # not in the current playlist, Quod Libet plays
+                # it as a one-song playlist; the queue itself is
+                # left alone.
+                player_run(ql_bin, QL_NOT_FOUND, f"--play-file={expected}",
+                           on_error="strict")
+            player_run(ql_bin, QL_NOT_FOUND, "--seek=0:00",
+                       on_error="strict")
+            player_run(ql_bin, QL_NOT_FOUND, "--play", on_error="strict")
+    elif player == "audacious":
+        if playback_unchanged(expected):
+            player_run(aud_bin, AUD_NOT_FOUND, "--playback-seek", "0")
+            player_run(aud_bin, AUD_NOT_FOUND, "--playback-play",
+                       on_error="strict")
+        else:
+            # Jump within the playing playlist (restoring
+            # membership if already sorted out of it is the
+            # caller's --restore-last job; here we add at the
+            # end only if the song is not in the playlist).
+            pos = aud_find_in_playlist(expected)
+            if pos is None:
+                player_run(aud_bin, AUD_NOT_FOUND, "--playlist-addurl",
+                           expected, on_error="die",
+                           die_message="Failed to add song to Audacious playlist")
+                length_raw = player_out(aud_bin, "--playlist-length")
+                if not re.fullmatch(r"[0-9]+", length_raw) \
+                        or int(length_raw) == 0:
+                    die("Cannot determine Audacious playlist length")
+                length = int(length_raw)
+                pos = length - 1
+                if not aud_position_is(pos, expected):
+                    pos = length
+            player_run(aud_bin, AUD_NOT_FOUND, "--playlist-jump", str(pos),
+                       on_error="die",
+                       die_message="Failed to jump to song in Audacious")
+            player_run(aud_bin, AUD_NOT_FOUND, "--playback-seek", "0")
+            player_run(aud_bin, AUD_NOT_FOUND, "--playback-play",
+                       on_error="strict")
+    swallow(write_current)
+
+
+# ------------------------------------------------------------
+# Dialog (song-end) mode
+# ------------------------------------------------------------
+
+def _parent_pid(pid):
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text(
+            encoding="utf-8", errors="replace")
+        return int(stat[stat.rindex(")") + 2:].split()[1])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def pid_is_self_or_ancestor(pid):
+    # True if pid is this process or one of its ancestors.
+    if not re.fullmatch(r"[0-9]+", str(pid)):
+        return False
+    walker = os.getpid()
+    while walker > 1:
+        if walker == pid:
+            return True
+        walker = _parent_pid(walker)
+        if walker is None:
+            return False
+    return walker == pid
+
+
+def kill_previous_dialog():
+    # Displace the previous dialog *and its launcher*: killing
+    # only the window leaves a launcher that is busy applying an
+    # answer (or stuck) alive and holding the dialog lock, which
+    # used to make the next invocation refuse to open. Returns
+    # True if anything was signalled.
+    signalled = False
+    if shutil.which("pkill") is not None:
+        rc = subprocess.run(
+            ["pkill", "-9", "-f", "fange-dialog --target"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        ).returncode
+        if rc == 0:
+            signalled = True
+    if dialog_lock_file and Path(dialog_lock_file).is_file():
+        try:
+            holder = Path(dialog_lock_file).read_text(
+                encoding="utf-8", errors="replace").split("\n")[0]
+        except OSError:
+            holder = ""
+        if re.fullmatch(r"[0-9]+", holder) \
+                and not pid_is_self_or_ancestor(int(holder)):
+            # Verify it is really a fange-sort launcher before
+            # killing (a stale PID could have been recycled).
+            try:
+                holder_cmd = Path(f"/proc/{holder}/cmdline") \
+                    .read_bytes().replace(b"\0", b" ") \
+                    .decode("utf-8", errors="replace")
+            except OSError:
+                holder_cmd = ""
+            if "fange-sort" in holder_cmd:
+                try:
+                    os.kill(int(holder), signal.SIGKILL)
+                    signalled = True
+                except OSError:
+                    pass
+    return signalled
+
+
+def dismiss_sorting_window():
+    # Called on EVERY fange-sort invocation (see main): a
+    # shortcut press dismisses a dialog left open instead of
+    # using it, and a new dialog launch replaces the previous
+    # one (latest invocation wins, its intent included). The
+    # displaced launcher dies with its window, so no action is
+    # ever applied twice.
+    if kill_previous_dialog():
+        time.sleep(0.1)
+
+
+def acquire_dialog_lock():
+    # Only one sorting dialog at a time, but a new launch ALWAYS
+    # wins: if a previous dialog holds the lock, displace it
+    # (window + launcher, see kill_previous_dialog) and wait for
+    # the release. Never refuse to open: if the lock somehow
+    # stays held (e.g. a descendant inherited the lock fd), open
+    # the dialog anyway instead of dying.
+    global _dialog_lock_fd
+    if not dialog_lock_file:
+        return
+    Path(dialog_lock_file).parent.mkdir(parents=True, exist_ok=True)
+    _dialog_lock_fd = os.open(
+        dialog_lock_file, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+    for _attempt in range(50):
+        try:
+            fcntl.flock(_dialog_lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            kill_previous_dialog()
+            time.sleep(0.1)
+            continue
+        try:
+            Path(dialog_lock_file).write_text(
+                f"{os.getpid()}\n", encoding="utf-8")
+        except OSError:
+            pass
+        return
+    print("fange-sort: previous dialog did not release its lock; "
+          "opening anyway", file=sys.stderr)
+
+
+def dialog_failure(message):
+    # Dialog startup/runtime failures must never be silent: the
+    # dialog is launched by the song-ended hook with no terminal
+    # attached, so a missing binary/GI binding would otherwise
+    # look like "no window appears and nothing happens".
+    print(f"fange-sort: {message}", file=sys.stderr)
+    notify_user("Error", message, "critical")
+    try:
+        log_action(f"DIALOG ERROR: {message}")
+    except OSError:
+        pass
+
+
+def prompt_dialog(target="", song_ended=False):
+    # The target is pinned here, shown in the dialog, and every
+    # action applies to that pinned file -- so whether the player
+    # loops the song, auto-advances, or Réécouter must replay the
+    # ended song, the action cannot be redirected to the next
+    # song. No minimum-played guard in this mode: the song has
+    # ended, i.e. it has been heard in full.
+    # Arguments: optional target file (song-ended hooks should
+    # pass the song that just ended when they know it), and a
+    # --song-ended flag (Audacious: reverse back to the ended song
+    # first, see below).
+    #
+    # Dialog output (one line):
+    #   save:<level>|<vocal>|<energy>|<mood>|<contexts>|<language>
+    #                                 (empty field = untouched;
+    #                                 mood/contexts/language
+    #                                 fields may be absent from
+    #                                 older dialogs; an empty
+    #                                 contexts field, when
+    #                                 present, clears
+    #                                 FANGE_CONTEXT)
+    #   delete | restore | replay
+    # Save semantics: FANGE_LEVEL is a tag like any other, but a
+    # non-empty level field is the trigger for the full sorting
+    # action (exactly like the legacy dialog: the rating writes
+    # FANGE_EVALUATED_DATE and updates the level playlists, the
+    # song is unqueued/removed, sorting-time credit is given;
+    # Voix/Energie are written first). A save with an empty level
+    # but Voix/Energie set is tags-only: only those tags change --
+    # FANGE_LEVEL itself is left untouched and the song is NOT
+    # sorted (stays queued, no date/playlists/credit). A save
+    # with everything empty is a no-op.
+    global dialog_bin
+
+    # Fall back to PATH when the sibling binary is missing (e.g. a
+    # --copy install made before fange-dialog existed), unless
+    # FANGE_DIALOG_BIN was set explicitly.
+    if not (Path(dialog_bin).is_file()
+            and os.access(dialog_bin, os.X_OK)) \
+            and not dialog_bin_setting:
+        found = shutil.which("fange-dialog")
+        if found:
+            dialog_bin = found
+    if not (Path(dialog_bin).is_file()
+            and os.access(dialog_bin, os.X_OK)):
+        dialog_failure(
+            f"GTK dialog not found or not executable: {dialog_bin} "
+            "— re-run ./install.sh in the Fange repo "
+            "(or set FANGE_DIALOG_BIN)")
+        return 1
+
+    acquire_dialog_lock()
+
+    # Clear any stray window from a displaced dialog (the lock
+    # holder recorded in the lock file is now this process, so
+    # kill_previous_dialog only removes leftover windows).
+    if kill_previous_dialog():
+        time.sleep(0.1)
+
+    # Audacious song-end hook, no explicit target: the player has
+    # already advanced to the NEXT song (that's what fired the
+    # hook). Go back one (--playlist-reverse, the legacy trick):
+    # the ended song becomes current again and loops while the
+    # dialog is open, and is then pinned as the target. This is
+    # deliberately NOT repeat-one -- with repeat-one Audacious
+    # considers the song as never ending, so no new-song event
+    # fires in the first place. An explicit --target (e.g. "%f"
+    # from the toward-end field) suppresses the reverse: the
+    # ended file is already known. Manual --dialog calls never
+    # pass --song-ended, so they pin the current song directly.
+    if not target and song_ended and player == "audacious":
+        player_run(aud_bin, AUD_NOT_FOUND, "--playlist-reverse")
+        for _try in range(10):
+            target = current_filename() or ""
+            if target:
+                break
+            time.sleep(0.1)
+
+    if target:
+        target = normalize_path(target)
+    else:
+        target = current_filename() or ""
+        if not target:
+            die(f"No song is currently playing in {player}")
+
+    now = current_filename() or ""
+    title = current_title() if now == target else ""
+    if not title:
+        title = Path(target).name
+
+    # Exit codes: 0 = a selection was printed, 1 = user cancelled
+    # (silent, as before), anything else = dialog failure such as
+    # missing Gtk bindings. Failures are surfaced, not swallowed.
+    err_fd, err_path = tempfile.mkstemp(
+        prefix="fange-dialog.",
+        dir=os.environ.get("TMPDIR") or "/tmp",
+    )
+    # The dialog process must not inherit the lock fd, or it would
+    # keep the lock held even after this launcher dies (close_fds
+    # is the default; our fd is non-inheritable anyway).
+    try:
+        proc = subprocess.run(
+            [dialog_bin, "--target", target, "--title", title],
+            stdout=subprocess.PIPE, stderr=err_fd,
+            stdin=subprocess.DEVNULL, text=True,
+        )
+    finally:
+        os.close(err_fd)
+    dialog_status = proc.returncode
+    selection = proc.stdout.rstrip("\n")
+    if dialog_status != 0:
+        try:
+            err_lines = Path(err_path).read_text(
+                encoding="utf-8", errors="replace").splitlines()[:3]
+        except OSError:
+            err_lines = []
+        Path(err_path).unlink(missing_ok=True)
+        # 1 = cancelled; 137/143 = killed by a newer dialog launch
+        # (latest-wins single instance), which is not an error.
+        if dialog_status in (1, 137, 143):
+            return 0
+        err_text = re.sub(r"  +", " ", " ".join(err_lines)).strip()[:300]
+        if not err_text:
+            err_text = f"fange-dialog exited with status {dialog_status}"
+        dialog_failure(err_text)
+        return 1
+    Path(err_path).unlink(missing_ok=True)
+
+    if selection.startswith("save:"):
+        fields = selection[len("save:"):].split("|")
+        level = fields[0] if len(fields) > 0 else ""
+        vocal = fields[1] if len(fields) > 1 else ""
+        energy = fields[2] if len(fields) > 2 else ""
+        mood = fields[3] if len(fields) > 3 else ""
+        contexts = None
+        if len(fields) > 4:
+            # Open vocabulary (dialog presets plus values
+            # already on the file): validate token shape;
+            # tagio enforces single-line values on write.
+            contexts = tuple(dict.fromkeys(
+                part for part in fields[4].split(",") if part))
+            if any(not part or part != part.strip()
+                   for part in contexts):
+                die(f"Invalid context value from dialog: "
+                    f"{fields[4]}")
+        if level and not re.fullmatch(r"[0-4]", level):
+            die(f"Invalid level from dialog: {level}")
+        if vocal and vocal not in ("true", "false"):
+            die(f"Invalid vocal value from dialog: {vocal}")
+        if energy and energy not in ("low", "medium", "high"):
+            die(f"Invalid energy value from dialog: {energy}")
+        if mood and mood not in DIALOG_MOODS:
+            die(f"Invalid mood value from dialog: {mood}")
+        language = fields[5] if len(fields) > 5 else ""
+        if language and language not in DIALOG_LANGUAGES:
+            die(f"Invalid language value from dialog: {language}")
+
+        if not level and not vocal and not energy and not mood \
+                and not language and contexts is None:
+            return 0
+
+        if not apply_extra_tags(target, vocal, energy, mood,
+                                contexts, language):
+            return 1
+
+        # Short summary of the other metadata updated above,
+        # for the (short) notification: e.g. "vocal=true energy=low".
+        extra_desc = ""
+        if vocal:
+            extra_desc = f"vocal={vocal}"
+        if energy:
+            if extra_desc:
+                extra_desc += " "
+            extra_desc += f"energy={energy}"
+        if mood:
+            if extra_desc:
+                extra_desc += " "
+            extra_desc += f"mood={mood}"
+        if contexts:
+            if extra_desc:
+                extra_desc += " "
+            extra_desc += "context=" + ",".join(contexts)
+        if language:
+            if extra_desc:
+                extra_desc += " "
+            extra_desc += f"lang={language}"
+
+        if not level:
+            log_action(f"TAGS-ONLY : {target} vocal={vocal} "
+                       f"energy={energy} mood={mood} "
+                       f"contexts="
+                       f"{','.join(contexts) if contexts else ''} "
+                       f"lang={language}")
+            body = display_path(target)
+            if extra_desc:
+                body += f" · {extra_desc}"
+            notify_user("Tags", body)
+            return 0
+
+        return set_level(level, target, False, extra_desc)
+    if selection == "delete":
+        return delete_current(target, False)
+    if selection == "restore":
+        restore_last()
+        return 0
+    if selection == "replay":
+        replay_song(target)
+        return 0
+    return 0
+
+
+# ------------------------------------------------------------
+# Player selection / auto-detection
+# ------------------------------------------------------------
+
+def validate_player():
+    if player in ("quodlibet", "audacious"):
+        return
+    if player == "":
+        die("No player selected")
+    die(f"Invalid player: {player} (expected quodlibet or audacious)")
+
+
+def detect_player():
+    # Hotkey/manual invocations without --from-* and without
+    # FANGE_PLAYER: ask both players who is there. Song-end hooks
+    # never reach this -- they pass --from-* explicitly.
+    global player
+    if player:
+        return
+
+    ql_up = aud_up = False
+    ql_status = ""
+    if shutil.which(ql_bin) is not None:
+        # NOTE: the status probe exits 1 when QL is not running
+        # (message on stderr, discarded here); player_out simply
+        # returns what was printed, which is empty then.
+        status_out = player_out(ql_bin, "--status")
+        first_line = status_out.split("\n")[0] if status_out else ""
+        words = first_line.split()
+        ql_status = words[0] if words else ""
+        if ql_status in ("playing", "paused"):
+            ql_up = True
+    if shutil.which(aud_bin) is not None:
+        if player_out(aud_bin, "--current-song-filename"):
+            aud_up = True
+
+    if ql_up and not aud_up:
+        player = "quodlibet"
+        return
+    if aud_up and not ql_up:
+        player = "audacious"
+        return
+    if ql_up and aud_up:
+        # Both running: whichever is actually playing wins.
+        ql_playing = ql_status == "playing"
+        aud_playing = subprocess.run(
+            [aud_bin, "--playback-playing"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        ).returncode == 0
+        if ql_playing and not aud_playing:
+            player = "quodlibet"
+            return
+        if aud_playing and not ql_playing:
+            player = "audacious"
+            return
+        die("Both Quod Libet and Audacious are running; set "
+            "FANGE_PLAYER=quodlibet|audacious or pass "
+            "--from-quodlibet/--from-audacious")
+    die(f"No supported player is running (looked for Quod Libet via "
+        f"'{ql_bin} --status' and Audacious via '{aud_bin}'); start "
+        f"one, or pass --from-quodlibet/--from-audacious")
+
+
+# ------------------------------------------------------------
+# Entry point
+# ------------------------------------------------------------
+
+def snapshot_current():
+    target = current_filename()
+    if not target:
+        die(f"No song is currently playing in {player}")
+    return target
+
+
+def main(argv):
+    global player
+    args = list(argv)
+
+    # Player selection flags are only honoured as LEADING
+    # arguments, so a --target value is never mistaken for one.
+    while args:
+        first = args[0]
+        if first == "--from-quodlibet":
+            player = "quodlibet"
+            args.pop(0)
+        elif first == "--from-audacious":
+            player = "audacious"
+            args.pop(0)
+        elif first in ("--player=quodlibet", "--player=audacious"):
+            player = first.split("=", 1)[1]
+            args.pop(0)
+        elif first.startswith("--player="):
+            die(f"Invalid player: {first[len('--player='):]} "
+                "(expected quodlibet or audacious)")
+        elif first == "--player":
+            if len(args) < 2:
+                print(USAGE, file=sys.stderr)
+                return 2
+            if args[1] in ("quodlibet", "audacious"):
+                player = args[1]
+            else:
+                die(f"Invalid player: {args[1]} "
+                    "(expected quodlibet or audacious)")
+            args = args[2:]
+        else:
+            break
+
+    # Any invocation dismisses a previous sorting window.
+    dismiss_sorting_window()
+
+    # --help works with no player running.
+    if args and args[0] in ("-h", "--help"):
+        print(USAGE)
+        return 0
+
+    if not player:
+        detect_player()
+    validate_player()
+
+    if not args:
+        return prompt_dialog("", False)
+
+    if args[0] in ("--dialog", "--song-ended"):
+        song_ended = args[0] == "--song-ended"
+        target = ""
+        index = 1
+        while index < len(args):
+            if args[index] == "--song-ended":
+                song_ended = True
+                index += 1
+            elif args[index] == "--target":
+                if len(args) - index != 2:
+                    print(USAGE, file=sys.stderr)
+                    return 2
+                target = normalize_path(args[index + 1])
+                if not Path(target).is_file():
+                    die(f"Target file does not exist: {args[index + 1]}")
+                index += 2
+            else:
+                print(USAGE, file=sys.stderr)
+                return 2
+        return prompt_dialog(target, song_ended)
+
+    if args[0] == "--target":
+        if len(args) != 2:
+            print(USAGE, file=sys.stderr)
+            return 2
+        target = normalize_path(args[1])
+        if not Path(target).is_file():
+            die(f"Target file does not exist: {args[1]}")
+        return prompt_dialog(target, False)
+
+    if len(args) != 1:
+        print(USAGE, file=sys.stderr)
+        return 2
+
+    action = args[0]
+    if action in ("-0", "-1", "-2", "-3", "-4"):
+        return set_level(action[1], snapshot_current(), True)
+    if action in ("-D", "--delete"):
+        return delete_current(snapshot_current(), True)
+    if action == "--restore-last":
+        restore_last()
+        return 0
+    if action == "--replay":
+        replay_current()
+        return 0
+    if action in ("-h", "--help"):
+        print(USAGE)
+        return 0
+    print(USAGE, file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except DieError as error:
+        print(f"fange-sort: {error}", file=sys.stderr)
+        sys.exit(2)

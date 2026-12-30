@@ -2,7 +2,7 @@
 # Copy to ~/.config/fange/config (or point FANGE_CONFIG at another file).
 # All values can also be set as environment variables or overridden via CLI flags.
 
-# Default directory containing M3U playlists (used by fange-rate, fange-rebuild, fange-migrate)
+# Default directory containing M3U playlists (used by fange-sort, fange-rebuild)
 # FANGE_PLAYLIST_DIR="$HOME/Music/playlists"
 
 # Default music library directory (used by fange-repair)
@@ -11,26 +11,46 @@
 # Default backup directory for destructive operations (used by fange-repair)
 # FANGE_BACKUP_DIR="$HOME/.local/share/fange/backups"
 
-# Colon-separated legacy/remote path prefixes to strip when matching CSV entries
-# (used by fange-enrich and fange-repair)
-# FANGE_OLD_ROOTS="/mnt/old-server/Music/:/media/archive/Music/"
-
-# Colon-separated CSV files to update during fange-repair
-# FANGE_CSV_FILES="$HOME/results.csv:$HOME/review.csv"
-
-# --- Quod Libet integration (fange-quodlibet) ---
-# State directory for log / sorted counter / Last.log / Currentlyplaying.txt
-# FANGE_STATE_DIR="$HOME/.local/state/fange"
+# --- Player front-end (fange-sort) ---
+# Which player to drive when no --from-quodlibet/--from-audacious
+# argument is given (song-end hooks always pass one explicitly).
+# Unset = auto-detect which of Quod Libet / Audacious is running.
+# FANGE_PLAYER="quodlibet"
+# FANGE_AUDTOOL_BIN="audtool"
 #
-# Favourites M3U used by -F instead of an Audacious playlist number
-# FANGE_FAVORITES_PLAYLIST="$HOME/Music/playlists/Favorites.m3u"
+# State directory for log / Last.log / Currentlyplaying.txt
+# FANGE_STATE_DIR="$HOME/.local/state/fange"
 #
 # Hotkey mode only: ignore actions until a song has played this long.
 # (Dialog/song-end mode has no guard: the song has been heard in full.)
 # FANGE_MIN_PLAY_SECONDS="5"
 #
-# Leisure-time interlock: seconds credited per sorted song (legacy
-# $scoreMus) into the temp-time file your leisure counter reads
-# (legacy $tempCount). Leave unset/empty to disable the time credit.
-# FANGE_SORTED_CREDIT_SECONDS="..."
-# FANGE_SORTED_TIME_FILE="$HOME/.local/state/fange/tempCount.txt"
+# Leisure-time interlock: seconds credited per sorted/deleted
+# song via 'timer add-seconds'. The timer tool owns all timer
+# state (and the counting). Default is 30 seconds per song;
+# set empty to disable the credit.
+FANGE_SORTED_CREDIT_SECONDS="30"
+#
+# After fange-rebuild generates the playlists, optionally import
+# them all into a player right away (audacious: new named
+# playlist tabs via audtool; quodlibet: native .xspf playlists).
+# Unset = ask interactively after a rebuild (skipped when there
+# is no terminal). CLI flag: --import-to=audacious|quodlibet|none
+# FANGE_REBUILD_IMPORT_TO="audacious"
+# FANGE_QUODLIBET_BIN="quodlibet"
+# FANGE_QUODLIBET_PLAYLIST_DIR="$HOME/.config/quodlibet/playlists"
+#
+# --- Automatic classification (fange-essentia, optional) ---
+# Energy thresholds in LUFS (maximum short-term loudness): at/below
+# the low value = "low", at/above the high value = "high", between
+# = "medium". CLI flags --energy-low/--energy-high override these.
+# FANGE_ENERGY_LOW_LUFS="-21"
+# FANGE_ENERGY_HIGH_LUFS="-12"
+# Directory holding the Essentia model .pb files.
+# FANGE_ESSENTIA_MODELS_DIR="$HOME/.local/share/fange/essentia-models"
+# Feature cache CSV (default: $FANGE_STATE_DIR/essentia-features.csv).
+# FANGE_ESSENTIA_CACHE="$HOME/.local/state/fange/essentia-features.csv"
+# Managed virtualenv for `fange-essentia --setup` (created on
+# demand; default shown). FANGE_ESSENTIA_PYTHON overrides the
+# interpreter used to create it.
+# FANGE_ESSENTIA_VENV="$HOME/.local/share/fange/venv"

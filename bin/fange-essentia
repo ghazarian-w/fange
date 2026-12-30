@@ -48,6 +48,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import time
 
 from collections import Counter
 from multiprocessing import Pool, get_context
@@ -516,6 +517,26 @@ def _handle_sigterm(signum, frame):
 signal.signal(signal.SIGTERM, _handle_sigterm)
 
 
+# Interruption outside the analysis loop (discovery, tag pass)
+# has no loop-local handler; turn it into the same friendly
+# one-liner instead of a traceback. Cache writes happen only
+# in the analysis loop (which handles this itself, killing
+# the workers); tag writes are transactional per file.
+def _excepthook(exc_type, exc_value, traceback):
+    if issubclass(exc_type, (KeyboardInterrupt, Interrupted)):
+        print(
+            "\nInterrupted. Progress is saved in the cache; "
+            "re-run the same command to resume.",
+            file=sys.stderr,
+            flush=True,
+        )
+        os._exit(130)
+    sys.__excepthook__(exc_type, exc_value, traceback)
+
+
+sys.excepthook = _excepthook
+
+
 # ------------------------------------------------------------
 # Reporting
 # ------------------------------------------------------------
@@ -527,6 +548,21 @@ fields = Counter()
 def problem(message):
     stats["problems"] += 1
     print(message, file=sys.stderr)
+
+
+class Heartbeat:
+    """Periodic progress lines during long phases, so nothing
+    runs silently for minutes on a slow machine."""
+
+    def __init__(self, interval=10.0):
+        self.interval = interval
+        self.last = time.monotonic()
+
+    def tick(self, message):
+        now = time.monotonic()
+        if now - self.last >= self.interval:
+            self.last = now
+            print(message, flush=True)
 
 
 # ------------------------------------------------------------
@@ -920,7 +956,12 @@ if scan_mode:
     discovered.sort(key=lambda p: str(p))
     stats["discovered"] = len(discovered)
 
-    for path in discovered:
+    heartbeat = Heartbeat()
+    for position, path in enumerate(discovered, 1):
+        heartbeat.tick(
+            f"  Checked {position:,} / {len(discovered):,} files "
+            f"against the cache..."
+        )
         try:
             stat_result = path.stat()
         except OSError as error:
@@ -1011,6 +1052,9 @@ if pending:
             initializer=init_worker,
             initargs=(models_dir, use_mood, use_voice),
         )
+        heartbeat = Heartbeat()
+        analysis_started = time.monotonic()
+        total_pending = len(work_items)
         try:
             for path_string, features, error in pool.imap_unordered(
                 analyze, work_items, chunksize=2
@@ -1019,9 +1063,23 @@ if pending:
                 stats["analyzed"] += 1
 
                 if stats["analyzed"] % 500 == 0:
-                    print(f"  Analyzed {stats['analyzed']:,}", flush=True)
                     stream.flush()
                     os.fsync(stream.fileno())
+
+                analyzed = stats["analyzed"]
+                elapsed = time.monotonic() - analysis_started
+                if analyzed and elapsed > 0:
+                    rate = analyzed / elapsed * 60.0  # tracks/minute
+                    eta_minutes = (
+                        (total_pending - analyzed) / rate if rate else 0.0
+                    )
+                    heartbeat.tick(
+                        f"  Analyzed {analyzed:,} / {total_pending:,} "
+                        f"({analyzed * 100 // total_pending}%)"
+                        f" | {rate:,.0f}/min"
+                        f" | ETA {eta_minutes:.0f} min"
+                        f" | elapsed {elapsed / 60:.1f} min"
+                    )
 
                 if error is not None or features is None:
                     stats["analysis_failed"] += 1
@@ -1113,17 +1171,16 @@ if loudness_values:
 print()
 print("Processing collection...", flush=True)
 
+heartbeat = Heartbeat()
 for path in sorted(usable, key=str):
     row = usable[path]
 
     stats["processed"] += 1
 
-    if stats["processed"] % 1000 == 0:
-        print(
-            f"  Processed {stats['processed']:,}"
-            f" | Changes {stats['changed']:,}",
-            flush=True,
-        )
+    heartbeat.tick(
+        f"  Processed {stats['processed']:,}"
+        f" | Changes {stats['changed']:,}"
+    )
 
     try:
         changed = update(

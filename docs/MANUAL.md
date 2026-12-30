@@ -417,7 +417,9 @@ from the feature cache of previous scans (threshold changes
 and tag passes against known tracks are nearly free). Pass
 `--scan` to discover new or changed files under ROOT and
 analyze those; after moving the library, one `--scan`
-re-matches everything by `FANGE_ID`.
+re-matches everything by `FANGE_ID`. Long phases stay
+verbose: a progress line (count, rate, ETA) at least every
+10 seconds, so a run is never silently chewing away.
 
 ## 5.9. `fange-repair` — fix new acquisitions
 
